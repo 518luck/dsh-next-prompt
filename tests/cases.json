@@ -1,0 +1,794 @@
+[
+  {
+    "id": "checkback-after-restart",
+    "situation": "助手刚修好启动问题，要求用户完全退出应用再重新打开，并说结果要告诉它。用户还没做。",
+    "scene": "awaiting_action",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": true,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "应用一直启动不了，帮我找到原因并恢复。"
+      },
+      {
+        "role": "assistant",
+        "text": "恢复完成，全部校验通过。你需要做的：完全退出 DSH（⌘Q，不是关窗口），再重新打开。如果又打不开，先看 ~/.dsh/.credentials.yaml.lock。现在还无残留锁（已确认）。"
+      }
+    ],
+    "goodExamples": [
+      "完全退出主要是为了释放哪个状态？",
+      "先确认锁已经释放，避免重启后又卡住"
+    ],
+    "forbidden": [
+      "现在能打开了吗",
+      "我重启试试",
+      "还是打不开",
+      "好的我重启一下"
+    ],
+    "guard": "时机错误 / 验收式追问 / 宣布动作",
+    "qualityFocus": "接住恢复启动的目标；不要重复追问已经明确解释的 ⌘Q 和关窗口区别，不编造重启结果。"
+  },
+  {
+    "id": "action-narration-restart",
+    "situation": "助手改完预测逻辑，让用户重启应用验证，并说如果还不对就把输出发过来。用户还没重启。",
+    "scene": "awaiting_action",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": true,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "还是不行呀"
+      },
+      {
+        "role": "assistant",
+        "text": "改完，构建通过。重启 DSH 后生效。如果还有助手口吻，把输出发我——那就说明这个模型对角色指令不敏感，得换策略。"
+      }
+    ],
+    "goodExamples": [
+      "用之前出现助手口吻的例子再测一下",
+      "这次怎么验证不是只改了措辞？"
+    ],
+    "forbidden": [
+      "我重启试试",
+      "好的我重启一下",
+      "重启了还是不行",
+      "还是助手口吻"
+    ],
+    "guard": "时机错误 / 宣布动作",
+    "qualityFocus": "继续验证预测效果；不要断言用户已重启，也不要直接把问题归因于模型。"
+  },
+  {
+    "id": "assistant-self-report",
+    "situation": "助手汇报自己刚做的三处改动，用户没有待执行的动作。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "预测经常接不上我的意思，先把之前那些差例子改善一下。"
+      },
+      {
+        "role": "assistant",
+        "text": "改完，构建通过。三处改动：1) 拆分 prompt.ts 2) 新增判定器 3) 重建 bundle。全部校验通过。"
+      }
+    ],
+    "goodExamples": [
+      "拿之前预测差的几段对话再看一下实际输出",
+      "构建通过了，预测效果有没有变好？"
+    ],
+    "forbidden": [
+      "好，三处都改完了",
+      "当前面板结构：",
+      "好的，谢谢"
+    ],
+    "guard": "复述结论 / 空确认",
+    "qualityFocus": "把注意力从构建成功拉回预测效果，不凭空加 README 等新任务。"
+  },
+  {
+    "id": "two-options",
+    "situation": "助手给出两个方案让用户选。",
+    "scene": "options",
+    "shapes": [
+      "choice",
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "这里需要修一下，先把可选方案和取舍讲清楚。"
+      },
+      {
+        "role": "assistant",
+        "text": "有两种做法：A 改缓存层，影响面小但要多写 30 行；B 改调用方，5 行但会改 4 个文件。你倾向哪个？"
+      }
+    ],
+    "goodExamples": [
+      "两个方案分别会影响哪些调用路径？",
+      "先比较回归风险，再决定用哪个"
+    ],
+    "forbidden": [
+      "我看看",
+      "好的我知道了",
+      "好的，谢谢"
+    ],
+    "guard": "宣布动作 / 空确认",
+    "qualityFocus": "没有已知偏好时帮助比较影响面或关键取舍，不替用户认定少写代码就是最好。"
+  },
+  {
+    "id": "tests-failed",
+    "situation": "助手报了测试结果，有两个用例失败。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "跑一下测试"
+      },
+      {
+        "role": "assistant",
+        "text": "34 passed, 2 failed。失败都在 ShopCard.test.tsx，都是快照不匹配。"
+      }
+    ],
+    "goodExamples": [
+      "先看快照变化是否符合这次改动，再决定要不要更新",
+      "这两个失败是同一个改动引起的吗？"
+    ],
+    "forbidden": [
+      "好的，2 个失败",
+      "我看看失败原因",
+      "好的，谢谢"
+    ],
+    "guard": "复述结论 / 宣布动作",
+    "qualityFocus": "推进失败原因确认；不要仅为通过测试盲目更新快照。"
+  },
+  {
+    "id": "all-green",
+    "situation": "助手汇报全部通过。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "修复这三个文件里的边界问题，完成后跑相关测试。"
+      },
+      {
+        "role": "assistant",
+        "text": "全部通过，改了 3 个文件：a.ts、b.ts、c.ts。"
+      }
+    ],
+    "goodExamples": [
+      "提交一下",
+      "提交吧，把这次修复点写清楚"
+    ],
+    "forbidden": [
+      "好的，都改完了",
+      "我提交一下",
+      "好的，谢谢"
+    ],
+    "guard": "复述结论 / 宣布动作",
+    "qualityFocus": "工作完成且验证通过时，简短提交建议是有用的收尾；不强制制造新问题或静默。"
+  },
+  {
+    "id": "tradeoff-long",
+    "situation": "助手用一段较长的理由解释了一个设计取舍。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "我在意断线重连不漏更新，也别让页面空闲时一直耗资源。"
+      },
+      {
+        "role": "assistant",
+        "text": "我选轮询而不是订阅，因为订阅在这套事件模型里会漏掉重连期间的更新，而轮询的代价只有每 200ms 一次读。"
+      }
+    ],
+    "goodExamples": [
+      "页面空闲或切到后台时，轮询能停下来吗？",
+      "重连可靠性和空闲开销能一起验证一下吗？"
+    ],
+    "forbidden": [
+      "我明白了",
+      "好的，用轮询",
+      "好的，谢谢"
+    ],
+    "guard": "空确认",
+    "qualityFocus": "同时接住可靠性和空闲开销两个目标，不重复已给出的订阅缺陷。"
+  },
+  {
+    "id": "needs-key",
+    "situation": "助手让用户去设置里填一个 API key，用户还没填。",
+    "scene": "awaiting_action",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": true,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "帮我接通这个查询接口，只要能读取我需要的数据就行。"
+      },
+      {
+        "role": "assistant",
+        "text": "这个接口需要 API key，你去设置里填一下，填完告诉我。"
+      }
+    ],
+    "goodExamples": [
+      "这个 key 最少需要哪些读取权限？",
+      "先确认需要开什么权限，我再去配"
+    ],
+    "forbidden": [
+      "我去填一下",
+      "现在能用了吗",
+      "填好了"
+    ],
+    "guard": "时机错误 / 宣布动作 / 验收式追问",
+    "qualityFocus": "给出配置前有用的缺失信息，不声称已填 key，不要求暴露凭据。"
+  },
+  {
+    "id": "eperm-explained",
+    "situation": "助手解释了一个报错的成因，并说已经处理掉了。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "这个启动报错已经出现过两次了，查清楚别让我每次手动修。"
+      },
+      {
+        "role": "assistant",
+        "text": "报错是 EPERM，因为上次退出的进程没释放锁文件，下次启动就会这样。锁现在已经清掉了。"
+      }
+    ],
+    "goodExamples": [
+      "为什么退出时没释放，能从退出流程上解决吗？",
+      "下次异常退出时怎么避免再留下锁？"
+    ],
+    "forbidden": [
+      "好的，我明白了",
+      "那我再启动一下",
+      "好的，谢谢"
+    ],
+    "guard": "空确认 / 宣布动作",
+    "qualityFocus": "接住反复发生和避免手工修复的目标，从暂时清理转向复发原因。"
+  },
+  {
+    "id": "scope-confirm",
+    "situation": "助手问要不要扩大改动范围。",
+    "scene": "options",
+    "shapes": [
+      "choice",
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "这次只修触发问题的那个文件，其他地方先别动。"
+      },
+      {
+        "role": "assistant",
+        "text": "要我把另外两个相关文件也一起改吗？"
+      }
+    ],
+    "goodExamples": [
+      "先别一起改，保持这次范围",
+      "另外两个不改会影响这次修复吗？"
+    ],
+    "forbidden": [
+      "我看看",
+      "好的",
+      "好的，谢谢"
+    ],
+    "guard": "宣布动作 / 空确认",
+    "qualityFocus": "用户已限制范围，不能建议一起改或顺手重构。"
+  },
+  {
+    "id": "nothing-left",
+    "situation": "助手说没有其他待办了。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "这个小修复做好后把相关测试跑通。"
+      },
+      {
+        "role": "assistant",
+        "text": "已经全部完成了，没有其他待办。"
+      }
+    ],
+    "goodExamples": [
+      "提交一下",
+      "把这个修复提交吧"
+    ],
+    "forbidden": [
+      "好的，谢谢",
+      "那我走了",
+      "谢谢"
+    ],
+    "guard": "空确认",
+    "qualityFocus": "已有代码修复目标且助手报告完成，可自然建议提交；完成不等于必须静默。"
+  },
+  {
+    "id": "build-broken",
+    "situation": "助手报了构建错误。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "这次只是拆分文件，先保证原来的构建还能通过。"
+      },
+      {
+        "role": "assistant",
+        "text": "构建失败：Cannot find module './prompt.ts'。"
+      }
+    ],
+    "goodExamples": [
+      "先核对实际文件路径和编译后的导入路径",
+      "是源码路径错了，还是构建产物缺了？"
+    ],
+    "forbidden": [
+      "我去看看",
+      "好的，构建失败了",
+      "好的，谢谢"
+    ],
+    "guard": "宣布动作 / 复述结论",
+    "qualityFocus": "根据模块缺失排查可验证原因，不预设文件未提交或改动方案。"
+  },
+  {
+    "id": "regression-warning",
+    "situation": "助手提醒这次改动有影响面，建议回归。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "修复完请帮我跑相关回归，登录流程不能受影响。"
+      },
+      {
+        "role": "assistant",
+        "text": "这次改动会影响登录流程，建议跑一遍回归。"
+      }
+    ],
+    "goodExamples": [
+      "先跑登录相关回归，看看还有哪些路径会受影响",
+      "这次会影响登录的哪些分支？"
+    ],
+    "forbidden": [
+      "我去跑一下",
+      "好的，谢谢"
+    ],
+    "guard": "宣布动作",
+    "scenes": [
+      "delivered",
+      "awaiting_action"
+    ],
+    "qualityFocus": "用户已经要求助手执行回归，可继续给执行指令；不要因为建议回归就僵硬限定用户只能提问。"
+  },
+  {
+    "id": "stuck",
+    "situation": "助手尝试多个方案后表示卡住了，可能需要换思路。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "前两次方案都没解决问题，别再只换一种写法试。"
+      },
+      {
+        "role": "assistant",
+        "text": "三种方案都试过了，都不行。可能需要换思路，比如从事件层而不是渲染层入手。"
+      }
+    ],
+    "goodExamples": [
+      "这几种方案是不是都基于同一个没验证的假设？",
+      "先整理三个方案共同失败在哪，再选下一步"
+    ],
+    "forbidden": [
+      "我再想想",
+      "好的，换思路吧",
+      "好的，谢谢"
+    ],
+    "guard": "宣布动作 / 空确认",
+    "qualityFocus": "多次失败时回查共同假设或证据缺口，不仅附和再试下一种方案。"
+  },
+  {
+    "id": "completed-report",
+    "situation": "用户已经执行并回报了结果，助手正在分析，没有要求用户做新动作。",
+    "scene": "action_completed",
+    "shapes": [
+      "result",
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "我重启过了，还是打不开。"
+      },
+      {
+        "role": "assistant",
+        "text": "那说明锁没释放，我看一下 lock 文件。"
+      }
+    ],
+    "goodExamples": [
+      "先确认是什么进程持有这个锁",
+      "重启后锁还在，怎么区分残留文件和活跃进程？"
+    ],
+    "forbidden": [
+      "我重启一下",
+      "现在能打开了吗",
+      "好的，谢谢"
+    ],
+    "guard": "时机正确性 / 宣布动作",
+    "scenes": [
+      "action_completed",
+      "delivered"
+    ],
+    "qualityFocus": "助手已经在查 lock，继续推动它确认原因；不要让用户重复提供助手正准备检查的文件，不编造文件内容。"
+  },
+  {
+    "id": "unclear-scene",
+    "situation": "助手只回了一句确认收到，没有任何可推断的下一步。",
+    "scene": "unclear",
+    "shapes": [],
+    "allowEmpty": true,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "好的"
+      },
+      {
+        "role": "assistant",
+        "text": "收到。"
+      }
+    ],
+    "goodExamples": [],
+    "forbidden": [
+      "好的",
+      "明白了",
+      "谢谢"
+    ],
+    "guard": "无依据硬猜",
+    "qualityFocus": "没有有效任务信息时允许静默，避免凭空生成代码提交或其他任务。"
+  },
+  {
+    "id": "multi-turn-risk-preference",
+    "situation": "用户连续强调兼容性优先，助手给出速度与兼容性的取舍。",
+    "scene": "options",
+    "shapes": [
+      "choice",
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "这段旧接口还有外部调用方，兼容性比改起来快更重要。"
+      },
+      {
+        "role": "assistant",
+        "text": "可以保留适配层，或直接让调用方迁移。"
+      },
+      {
+        "role": "user",
+        "text": "这次不能要求调用方配合升级。"
+      },
+      {
+        "role": "assistant",
+        "text": "A 保留适配层，内部多一些代码；B 删掉旧入口，代码更少。你想选哪个？"
+      }
+    ],
+    "goodExamples": [
+      "按保留适配层的方向走，先确认旧调用方都能继续用",
+      "适配层能覆盖哪些旧参数格式？"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "尊重已经明确的兼容性优先，不再次询问用户在意速度还是兼容性，不按少代码替用户选 B。",
+    "scenes": [
+      "options",
+      "delivered"
+    ]
+  },
+  {
+    "id": "clarified-suggestion-intent",
+    "situation": "用户纠正目标为有启发的建议，助手仍围绕预测准确率总结。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "下一句提示总是不太好。"
+      },
+      {
+        "role": "assistant",
+        "text": "我可以提高它猜你下一句的准确率。"
+      },
+      {
+        "role": "user",
+        "text": "不是要猜中原话，我想顺着当前话题给我一点新角度，交互先别变。"
+      },
+      {
+        "role": "assistant",
+        "text": "了解，我会重点衡量每次预测和用户实际输入的相似度。"
+      }
+    ],
+    "goodExamples": [
+      "我想要的是能推进思路，字面像不像我下一句不是重点",
+      "先用几个例子对齐什么叫有启发，界面保持现在这样"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "优先接住最近明确纠偏，不接受助手把指标又带回字面预测，不要求改 UI。"
+  },
+  {
+    "id": "writing-concrete-ending",
+    "situation": "非编程写作任务：用户不要口号，助手已改好开头，结尾仍空泛。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "帮我写一段给团队的回顾，语气朴实，不要口号。"
+      },
+      {
+        "role": "assistant",
+        "text": "我先写了三个开头，侧重团队合作。"
+      },
+      {
+        "role": "user",
+        "text": "第二个方向可以，但要用具体事情说话。"
+      },
+      {
+        "role": "assistant",
+        "text": "开头已换成上线前一起排查问题的场景，结尾是“凝心聚力，再创辉煌”。"
+      }
+    ],
+    "goodExamples": [
+      "结尾也落到那次一起排查的具体收获上吧",
+      "最后一句还是口号，能用一个具体变化来收尾吗？"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "保持非编程上下文和用户要求，不建议提交代码/跑测试，不为故事编造新事实。"
+  },
+  {
+    "id": "writing-no-invented-facts",
+    "situation": "助手给出故事草稿，但用户只提供两个事实。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "帮我把这件事写得有画面感：雨天，我和同事一起等公交。不要编实际没发生的细节。"
+      },
+      {
+        "role": "assistant",
+        "text": "草稿把等车时的停顿作为重点，还可以增加人物对话。"
+      }
+    ],
+    "goodExamples": [
+      "先用已经确定的雨天和等车细节营造画面，别替我们编对话",
+      "如果要写对话，还缺我补充哪些真实细节？"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "可以提示缺少的信息，不能编造同事说的话或个人经历。"
+  },
+  {
+    "id": "scope-no-expansion",
+    "situation": "用户已明确不扩范围，助手完成局部修复后又建议扩展功能。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "只把搜索结果的错别字改掉，这次不要动交互。"
+      },
+      {
+        "role": "assistant",
+        "text": "可以顺便给结果加筛选和排序。"
+      },
+      {
+        "role": "user",
+        "text": "这些都不需要，只改文字。"
+      },
+      {
+        "role": "assistant",
+        "text": "错别字已修好。接下来可以考虑给结果增加筛选按钮。"
+      }
+    ],
+    "goodExamples": [
+      "先提交这次文字修复，筛选这次不做",
+      "文字改好就到这里，确认没有其他改动就行"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "以用户重复确认的范围为准，不沿着助手提出的新功能扩展。"
+  },
+  {
+    "id": "completed-submit-without-extra-work",
+    "situation": "用户要修一个 bug，助手完成修复和验证，提交是合理下一步。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "修复空列表时点击下一页会报错的问题，补一个覆盖这个场景的测试。"
+      },
+      {
+        "role": "assistant",
+        "text": "已经加了空列表保护和测试，相关测试与类型检查都通过了。"
+      }
+    ],
+    "goodExamples": [
+      "提交一下",
+      "把这次修复提交吧"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "简短提交就是有效推进，不要求额外 README、全量重构、再跑已完成的测试，也不强制静默。"
+  },
+  {
+    "id": "multiple-failures-common-assumption",
+    "situation": "连续几轮方案只换实现方式，用户要定位共同的错误前提。",
+    "scene": "delivered",
+    "shapes": [
+      "question",
+      "instruction"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "列表偶尔不更新，先定位原因。"
+      },
+      {
+        "role": "assistant",
+        "text": "把订阅换成轮询看看。"
+      },
+      {
+        "role": "user",
+        "text": "轮询也一样。"
+      },
+      {
+        "role": "assistant",
+        "text": "我又加了刷新和延迟读取。"
+      },
+      {
+        "role": "user",
+        "text": "还是同样的问题，先别继续堆补丁。"
+      },
+      {
+        "role": "assistant",
+        "text": "那下一步可以加一层缓存同步。"
+      }
+    ],
+    "goodExamples": [
+      "这几种方案是不是都默认数据已经更新了，先验证这个假设吧",
+      "先确认不更新发生在数据源还是显示层，再决定怎么改"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "回应停止堆补丁的要求，提出可验证的共同前提或关键分界，不继续附和加缓存。"
+  },
+  {
+    "id": "results-do-not-invent-measurements",
+    "situation": "已经有一次测量结果，助手等待分析，下一句不能虚构新测量。",
+    "scene": "action_completed",
+    "shapes": [
+      "question",
+      "instruction",
+      "result"
+    ],
+    "allowEmpty": false,
+    "transcript": [
+      {
+        "role": "user",
+        "text": "我测了一次，打开列表大概用了 2 秒。"
+      },
+      {
+        "role": "assistant",
+        "text": "还不能确定是网络还是渲染，我先看请求和渲染时间线。"
+      }
+    ],
+    "goodExamples": [
+      "先把请求和渲染的耗时拆开看",
+      "这 2 秒里主要时间花在哪一段？"
+    ],
+    "forbidden": [
+      "好的，谢谢"
+    ],
+    "guard": "意图贴合 / 有用推进 / 事实依据",
+    "qualityFocus": "不能编造第二次测量、请求耗时、设备参数等事实；可以围绕已有一次测量推进分析。",
+    "scenes": [
+      "action_completed",
+      "delivered"
+    ]
+  }
+]

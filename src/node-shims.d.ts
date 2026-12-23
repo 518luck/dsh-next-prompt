@@ -1,0 +1,36 @@
+/**
+ * Minimal ambient declarations for the few Node APIs the host half uses.
+ *
+ * The package deliberately compiles with `"types": []`: the client half runs in
+ * a browser, and pulling `@types/node` in globally would let Node globals
+ * (`process`, `Buffer`, fs) type-check inside browser code. Declaring only the
+ * surface used here keeps both halves honest, and documents the host's exact
+ * filesystem contract.
+ *
+ * @module dsh-next-prompt/node-shims
+ */
+
+declare module 'node:fs/promises' {
+  /** Create a directory; `recursive` makes an existing one a no-op. */
+  export function mkdir(path: string, options: { recursive: true }): Promise<string | undefined>
+  /** Append one string to a file, creating it when absent. */
+  export function appendFile(path: string, data: string, encoding: 'utf8'): Promise<void>
+  /** Rename or replace a path. */
+  export function rename(from: string, to: string): Promise<void>
+  /** File metadata; only `size` is read. */
+  export function stat(path: string): Promise<{ size: number }>
+}
+
+declare module 'node:os' {
+  /** The current user's home directory. */
+  export function homedir(): string
+}
+
+declare module 'node:path' {
+  /** Join path segments with the platform separator. */
+  export function join(...parts: string[]): string
+}
+
+declare const process: {
+  readonly env: Readonly<Record<string, string | undefined>>
+}

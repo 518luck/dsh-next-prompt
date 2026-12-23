@@ -1,0 +1,2 @@
+# Standalone package: never join a parent workspace.
+packages: []

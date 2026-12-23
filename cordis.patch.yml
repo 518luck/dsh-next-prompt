@@ -1,0 +1,8 @@
+# dsh-next-prompt bundle patch — composer prediction + prompt history.
+#
+# Mounts the browser half by inserting one row into the dsh.client roster; the
+# loader imports the package root (node half: the prediction service) and the
+# modules node half serves exports["./client"] to the browser.
+- insert:
+    - id: dsh-next-prompt
+      name: dsh-next-prompt

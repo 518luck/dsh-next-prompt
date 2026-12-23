@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { ContextSummaries, prepareWindowContext, requestMeter } from '../src/windowContext.ts'
+import { buildMessage, buildTranscript } from '../src/prompt.ts'
+
+// Deterministic request prices make capacity behavior observable without
+// claiming these test units are an exact tokenizer for any provider.
+const measure = (system, message) => system.length + message.length
+const user = text => ({ role: 'user', text })
+const assistant = text => ({ role: 'assistant', text })
+function environment(patch = {}) {
+  const calls = []
+  const trace = []
+  const options = {
+    system: 'Prediction instructions', outputTokens: 1024,
+    contextWindow: 8000, measure, signal: new AbortController().signal,
+    cache: new ContextSummaries(), routeKey: 'session/p/m',
+    trace: value => trace.push(value),
+    summarize: async (system, message, outputTokens) => {
+      calls.push({ system, message, outputTokens })
+      return '既定目标：保留现有交互，只改预测质量，先看样例验收。'
+    },
+    ...patch,
+  }
+  return { options, calls, trace }
+}
+const longHistory = () => [
+  user('最初约定：保留现有交互，只改预测质量，先看样例验收。'),
+  assistant('已有完整分析。'.repeat(5000)),
+  user('继续。'), assistant('近期完整回答，需要回看之前的约定。'),
+]
+
+test('a large real window keeps the complete history, including early intent beyond former caps', async () => {
+  const history = [...longHistory(), ...Array.from({ length: 80 }, (_, i) => [user(`问 ${i}`), assistant(`答 ${i}`)]).flat()]
+  const env = environment({ contextWindow: 128000 })
+  const result = await prepareWindowContext(history, env.options)
+  assert.equal(result.entries, history)
+  assert.equal(result.compacted, false)
+  assert.equal(env.calls.length, 0)
+  assert.ok(result.inputTokens + env.options.outputTokens < env.options.contextWindow)
+})
+
+test('an unknown window preserves all input without inventing a fallback ceiling', async () => {
+  const env = environment({ contextWindow: undefined })
+  const history = longHistory()
+  const result = await prepareWindowContext(history, env.options)
+  assert.equal(result.entries, history)
+  assert.equal(env.calls.length, 0)
+})
+
+test('true overflow consumes every earlier character and keeps recent messages intact', async () => {
+  const env = environment()
+  const history = longHistory()
+  const before = structuredClone(history)
+  const result = await prepareWindowContext(history, env.options)
+  assert.equal(result.compacted, true)
+  assert.ok(env.calls.length > 1, 'oversized messages are processed in multiple chunks')
+  const fragments = env.calls.map(call => call.message.split('Next chronological transcript fragment:\n')[1]).join('')
+  assert.equal(fragments, buildTranscript(history.slice(0, 2)), 'no middle section can silently disappear')
+  for (const call of env.calls) assert.ok(measure(call.system, call.message) + call.outputTokens <= env.options.contextWindow)
+  assert.equal(result.entries[0].checkpoint, true)
+  assert.match(result.entries[0].text, /保留现有交互/)
+  assert.deepEqual(result.entries.slice(-2), history.slice(-2))
+  assert.deepEqual(history, before, 'prediction compaction must never change the real session history')
+  assert.ok(result.inputTokens + env.options.outputTokens <= env.options.contextWindow)
+})
+
+test('request budget includes the actual system prompt, correction, framing and output reservation', async () => {
+  const history = [user('要求'), assistant('回答'.repeat(2000)), user('继续'), assistant('完整尾部')]
+  const short = environment({ contextWindow: 10000 })
+  assert.equal((await prepareWindowContext(history, short.options)).compacted, false)
+  const long = environment({ contextWindow: 10000, system: '完整自定义提示词。'.repeat(650), correction: '请修正格式。'.repeat(30) })
+  const result = await prepareWindowContext(history, long.options)
+  assert.equal(result.compacted, true)
+  assert.equal(result.inputTokens, measure(long.options.system, buildMessage(result.entries, long.options.correction)))
+  assert.ok(result.inputTokens + long.options.outputTokens <= long.options.contextWindow)
+})
+
+test('a latest exchange that cannot fit is refused rather than clipped', async () => {
+  const env = environment()
+  const history = [user('早先约定'), assistant('已对齐'), user('最新完整要求'.repeat(3000)), assistant('回答')]
+  await assert.rejects(prepareWindowContext(history, env.options), /latest complete exchange/)
+  assert.equal(env.calls.length, 0)
+})
+
+test('empty or failed compaction cannot produce a truncated prediction input', async () => {
+  for (const summarize of [async () => '', async () => { throw new Error('provider refused summary') }]) {
+    const env = environment({ summarize })
+    await assert.rejects(prepareWindowContext(longHistory(), env.options), /empty|refused/)
+  }
+})
+
+test('completed checkpoints are reused and edited earlier intent invalidates them', async () => {
+  const env = environment()
+  const history = longHistory()
+  const first = await prepareWindowContext(history, env.options)
+  const calls = env.calls.length
+  assert.deepEqual(await prepareWindowContext(history, env.options), first)
+  assert.equal(env.calls.length, calls)
+  history[0] = user('更正约定：可以调整交互，先看效果。')
+  await prepareWindowContext(history, env.options)
+  assert.ok(env.calls.length > calls)
+  assert.ok(env.calls.slice(calls).some(call => call.message.includes('更正约定')))
+})
+
+test('cancellation stops remaining compaction chunks and cannot publish a checkpoint', async () => {
+  const controller = new AbortController()
+  let calls = 0
+  const env = environment({ signal: controller.signal, summarize: async () => { calls++; controller.abort(); return '旧摘要' } })
+  await assert.rejects(prepareWindowContext(longHistory(), env.options), /cancelled/)
+  assert.equal(calls, 1)
+})
+
+test('Harness request meter prices both actual messages and safely falls back on unavailable meters', () => {
+  const seen = []
+  const meter = requestMeter({ estimateMessage(message) { seen.push(message); return message.content[0].text.length + 8 } })
+  assert.equal(meter('system', 'request'), 29)
+  assert.deepEqual(seen.map(message => message.role), ['system', 'user'])
+  assert.ok(Number.isFinite(requestMeter({ estimateMessage() { throw new Error('unavailable') } })('指令', '对话')))
+})
