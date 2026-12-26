@@ -129,9 +129,12 @@ dsh plugin --profile web add github:518luck/dsh-next-prompt
 pnpm install
 pnpm typecheck     # tsc --noEmit
 pnpm test          # 离线单元和集成测试
+pnpm test:fixtures # 离线校验全部合成用例及两段 YAML 的解析，不调用模型
 pnpm build         # 产出 lib/index.js（node 半区）+ lib/client.js（浏览器闭包格式）
 pnpm dev           # 配合 pnpm run dev:web 时可热重载客户端
 ```
+
+在线评测会消耗模型额度。`pnpm test:effects` 默认用 24 条基础样本。`SUITE=all` 可覆盖全部样本，其中 7 条单独核对 `previous` 的分类，涵盖反问、改写请求和没有前一条助手回复的情况。`MODE=manual` 只标记触发来源，生成提示词和评审标准相同。仅检查用例和输出格式无法判断建议是否好用。
 
 `src/` 是源码，`lib/` 是构建产物（不入仓库；`prepare` 脚本会在安装时现场构建）。
 
