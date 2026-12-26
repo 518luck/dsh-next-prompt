@@ -42,22 +42,51 @@ const SUMMARY_SYSTEM = [
   'Use the conversation language, compact factual notes, and no preamble. Output only the checkpoint, with no tools or next-message suggestion.',
 ].join('\n')
 
-interface SummaryProgress { readonly consumed: number; readonly text: string }
+interface SummaryProgress {
+  readonly prefix: readonly HistoryEntry[]
+  /** Number of entries touched, including a possibly partial final entry. */
+  readonly covered: number
+  readonly consumed: number
+  readonly text: string
+  readonly complete: boolean
+}
+
+/** Text delimiters can occur in a transcript, so compare message boundaries too. */
+export function matchesPrefix(history: readonly HistoryEntry[], prefix: readonly HistoryEntry[], count = prefix.length): boolean {
+  if (history.length < count) return false
+  if (history === prefix) return true
+  for (let index = 0; index < count; index++) {
+    const entry = prefix[index]
+    const actual = history[index]
+    if (!entry || !actual || actual.role !== entry.role || actual.text !== entry.text || actual.checkpoint !== entry.checkpoint) return false
+  }
+  return true
+}
 
 /** A small in-memory cache of successful work; its bound never limits model input. */
 export class ContextSummaries {
-  private readonly entries = new Map<string, SummaryProgress>()
-  get(key: string): SummaryProgress | undefined { return this.entries.get(key) }
+  private readonly entries = new Map<string, SummaryProgress[]>()
+  get(key: string, history: readonly HistoryEntry[], limit: number, purpose: 'reuse' | 'resume'): SummaryProgress | undefined {
+    // Direct reuse needs a complete summary. Incremental work needs a strictly
+    // shorter summary or a partially processed fragment at the new boundary.
+    return this.entries.get(key)?.find(item =>
+      item.covered <= limit && (purpose === 'reuse' ? item.complete : !item.complete || item.covered < limit)
+      && matchesPrefix(history, item.prefix, item.covered))
+  }
   set(key: string, value: SummaryProgress): void {
+    // Keep recent boundaries for edits and cancelled requests. Intermediate
+    // fragments from the same compaction share a single history snapshot.
+    const previous = this.entries.get(key) ?? []
+    const older = previous.filter(item => item.consumed < value.consumed
+      && matchesPrefix(value.prefix, item.prefix, item.covered)).slice(0, 7)
     this.entries.delete(key)
-    this.entries.set(key, value)
+    this.entries.set(key, [value, ...older])
     while (this.entries.size > 4) {
       const oldest = this.entries.keys().next()
       if (oldest.done) break
       this.entries.delete(oldest.value)
     }
   }
-  delete(key: string): void { this.entries.delete(key) }
   clear(): void { this.entries.clear() }
 }
 
@@ -103,27 +132,56 @@ export async function prepareWindowContext(history: readonly HistoryEntry[], opt
     if (signal.aborted) throw new Error('prediction cancelled during context preparation')
   }
   checkCancelled()
-  let latestUser = -1
-  history.forEach((entry, index) => { if (entry.role === 'user' && !entry.checkpoint) latestUser = index })
-  let start = latestUser >= 0 ? latestUser : Math.max(0, history.length - 1)
+  const boundaries: number[] = []
+  history.forEach((entry, index) => { if (entry.role === 'user' && !entry.checkpoint) boundaries.push(index) })
+  const latest = boundaries.at(-1) ?? Math.max(0, history.length - 1)
+  const key = JSON.stringify([options.routeKey, window, options.summaryOutputLimit])
+  const reuse = options.cache.get(key, history, latest, 'reuse')
+  if (reuse && history[reuse.covered]?.role === 'user') {
+    // Exhaust the space genuinely available after compression before asking
+    // the model to merge anything else. Reprice every correction and append.
+    const entries = [checkpoint(reuse.text), ...history.slice(reuse.covered)]
+    const price = measure(system, render(entries))
+    if (price + options.outputTokens <= window) {
+      options.trace(`reused checkpoint for ${reuse.covered} unchanged earlier messages`)
+      return { entries, inputTokens: price, compacted: true }
+    }
+  }
   const empty = checkpoint('')
-  const space = window - options.outputTokens - measure(system, render([empty, ...history.slice(start)]))
+  const space = window - options.outputTokens - measure(system, render([empty, ...history.slice(latest)]))
   const available = window - options.outputTokens - measure(system, render([]))
   const summaryTokens = Math.floor(Math.min(available / 4, space / 2, options.summaryOutputLimit ?? Infinity))
-  if (start === 0 || summaryTokens < 1) {
+  if (latest === 0 || summaryTokens < 1) {
     throw new Error('the latest complete exchange and prediction prompt cannot fit the model window; no messages were truncated')
   }
-  // Spend the remaining window on whole recent exchanges, not fixed message counts.
-  for (let previous = start - 1; previous >= 0; previous -= 1) {
-    if (history[previous]?.role !== 'user') continue
-    if (measure(system, render([empty, ...history.slice(previous)])) + summaryTokens + options.outputTokens > window) break
-    start = previous
+  // Probe from the newest exchange, then bisect only the uncertain interval.
+  // Repricing one extra exchange at a time repeatedly renders a growing tail.
+  const fits = (distance: number): boolean => {
+    const start = boundaries[boundaries.length - distance - 1]
+    if (start === undefined || start === 0) return false
+    const price = measure(system, render([empty, ...history.slice(start)]))
+    return price + summaryTokens + options.outputTokens <= window
   }
-  const source = buildTranscript(history.slice(0, start))
-  const key = JSON.stringify([options.routeKey, window, summaryTokens, source])
-  const saved = options.cache.get(key)
+  let near = 0
+  let far = 1
+  while (fits(far)) { near = far; far *= 2 }
+  while (far - near > 1) {
+    const middle = Math.floor((near + far) / 2)
+    if (fits(middle)) near = middle
+    else far = middle
+  }
+  const start = boundaries[boundaries.length - near - 1] ?? latest
+  // A completed checkpoint for exactly this boundary was repriced above
+  // and did not fit. Try an earlier boundary or recompact with the new budget.
+  let saved = options.cache.get(key, history, start, 'resume')
+  if (saved && measure(SUMMARY_SYSTEM, summaryMessage(saved.text, '')) + summaryTokens >= window) saved = undefined
+  const prefix = history.slice(0, start).map(entry => ({ ...entry }))
+  const source = buildTranscript(prefix)
   let consumed = saved?.consumed ?? 0
   let summary = saved?.text ?? ''
+  let covered = 0
+  let coveredChars = 0
+  if (saved) options.trace(`continuing from checkpoint after ${consumed} earlier characters`)
   options.trace(`context window exceeded: estimated ${inputTokens} input + ${options.outputTokens} output > ${window}; preserving ${history.length - start} recent complete messages`)
   while (consumed < source.length) {
     checkCancelled()
@@ -147,15 +205,24 @@ export async function prepareWindowContext(history: readonly HistoryEntry[], opt
     }
     summary = next
     consumed = low
-    if (consumed < source.length) options.cache.set(key, { consumed, text: summary })
+    if (consumed < source.length) {
+      // A chunk can stop mid-message. An edit in a later message should
+      // invalidate this suffix only; never infer identity from length alone.
+      while (coveredChars < consumed && covered < prefix.length) {
+        const entry = prefix[covered]
+        if (!entry) throw new Error('missing summary input')
+        coveredChars += (covered > 0 ? 2 : 0) + buildTranscript([entry]).length
+        covered++
+      }
+      options.cache.set(key, { prefix, covered, consumed, text: summary, complete: false })
+    }
     options.trace(`prediction-only checkpoint: processed ${consumed}/${source.length} earlier characters`)
   }
   const entries = [checkpoint(summary), ...history.slice(start)]
   const preparedTokens = measure(system, render(entries))
   if (preparedTokens + options.outputTokens > window) {
-    options.cache.delete(key)
     throw new Error('context checkpoint did not fit the model window; no intent was silently truncated')
   }
-  options.cache.set(key, { consumed, text: summary })
+  options.cache.set(key, { prefix, covered: prefix.length, consumed, text: summary, complete: true })
   return { entries, inputTokens: preparedTokens, compacted: true }
 }

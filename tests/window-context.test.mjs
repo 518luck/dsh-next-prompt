@@ -118,3 +118,89 @@ test('Harness request meter prices both actual messages and safely falls back on
   assert.deepEqual(seen.map(message => message.role), ['system', 'user'])
   assert.ok(Number.isFinite(requestMeter({ estimateMessage() { throw new Error('unavailable') } })('指令', '对话')))
 })
+
+const rounds = count => Array.from({ length: count }, (_, i) => [
+  user(`第${i}轮：保留约束`), assistant(`第${i}轮：${'答'.repeat(600)}`),
+]).flat()
+
+test('appends reuse a verified checkpoint, and merge only newly displaced history as the tail fills', async () => {
+  const env = environment()
+  const history = rounds(50)
+  const first = await prepareWindowContext(history, env.options)
+  const calls = env.calls.length
+  assert.ok(calls > 2)
+  const correction = await prepareWindowContext(history, { ...env.options, correction: '返回合规格式' })
+  assert.deepEqual(correction.entries, first.entries)
+  assert.ok(correction.inputTokens > first.inputTokens)
+  const append = await prepareWindowContext(rounds(51), env.options)
+  assert.equal(env.calls.length, calls)
+  assert.deepEqual(append.entries.slice(-2), rounds(51).slice(-2))
+  const next = rounds(55)
+  const merged = await prepareWindowContext(next, env.options)
+  assert.equal(env.calls.length, calls + 1)
+  const fragment = env.calls.at(-1).message.split('Next chronological transcript fragment:\n')[1]
+  const older = history.slice(0, history.length - (first.entries.length - 1))
+  const displaced = next.slice(0, next.length - (merged.entries.length - 1))
+  assert.equal(buildTranscript(older) + fragment, buildTranscript(displaced))
+  assert.ok(env.calls.at(-1).message.includes(first.entries[0].text))
+  assert.ok(merged.inputTokens + env.options.outputTokens <= env.options.contextWindow)
+})
+
+test('late same-length edits restart from the last valid chunk and never inherit a different route', async () => {
+  const env = environment()
+  const history = rounds(50)
+  await prepareWindowContext(history, env.options)
+  const initial = env.calls.length
+  // In-place mutation must not change the saved input.
+  history[68].text = '第34轮：取消约束'
+  await prepareWindowContext(history, env.options)
+  const retries = env.calls.slice(initial)
+  assert.ok(retries.length > 0 && retries.length < initial)
+  assert.ok(retries.some(call => call.message.includes('第34轮：取消约束')))
+  assert.ok(!retries.some(call => call.message.includes('第0轮')))
+  const beforeSwitch = env.calls.length
+  await prepareWindowContext(history, { ...env.options, routeKey: 'other/p/m' })
+  assert.ok(env.calls.slice(beforeSwitch).some(call => call.message.includes('第0轮')))
+  env.options.cache.clear()
+  const beforeClear = env.calls.length
+  await prepareWindowContext(history, env.options)
+  assert.ok(env.calls.slice(beforeClear).some(call => call.message.includes('第0轮')))
+})
+
+test('many short turns retain the same maximal recent suffix with logarithmic whole-tail probes', async () => {
+  const history = Array.from({ length: 2000 }, (_, i) => [
+    user(`问 ${i}`), assistant('a'.repeat(95)),
+  ]).flat()
+  let probes = 0
+  const env = environment({ contextWindow: 128000, measure(system, message) {
+    if (system === 'Prediction instructions') probes++
+    return measure(system, message)
+  } })
+  const result = await prepareWindowContext(history, env.options)
+  assert.ok(result.compacted)
+  assert.ok(probes < 32, `whole-tail probes: ${probes}`)
+  const tail = result.entries.slice(1)
+  assert.equal(tail[0].role, 'user')
+  assert.deepEqual(tail, history.slice(-tail.length))
+  const empty = { role: 'user', checkpoint: true, text: '' }
+  const reservation = env.calls[0].outputTokens + env.options.outputTokens
+  const price = entries => measure(env.options.system, buildMessage([empty, ...entries])) + reservation
+  assert.ok(price(tail) <= env.options.contextWindow)
+  assert.ok(price(history.slice(-tail.length - 2)) > env.options.contextWindow)
+})
+
+test('a cancelled chain resumes only verified earlier fragments', async () => {
+  const env = environment()
+  const controller = new AbortController()
+  let calls = 0
+  await assert.rejects(prepareWindowContext(rounds(50), { ...env.options, signal: controller.signal,
+    summarize: async () => {
+      if (++calls === 2) controller.abort()
+      return calls === 1 ? '第一段已验证' : '取消后内容'
+    },
+  }), /cancelled/)
+  const result = await prepareWindowContext(rounds(50), env.options)
+  assert.match(env.calls[0].message, /第一段已验证/)
+  assert.doesNotMatch(env.calls[0].message, /取消后内容|第0轮/)
+  assert.deepEqual(result.entries.slice(-2), rounds(50).slice(-2))
+})
