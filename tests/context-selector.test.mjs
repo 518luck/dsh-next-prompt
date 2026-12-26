@@ -70,6 +70,17 @@ test('a same-node-count edit on reused node objects produces an updated context'
   assert.equal(first.turns.at(-2).text, '消息 78')
 })
 
+test('a new reply id invalidates identical projected content', () => {
+  const reader = createPredictionContextReader()
+  const read = anchorSeq => reader.select({ nodes: [
+    { kind: 'assistant-step', anchorSeq, data: { blocks: [{ kind: 'text', text: '已完成' }] } },
+  ] }, true)
+  const first = read(42)
+  assert.equal(read(42), first)
+  assert.notEqual(read(43).turns, first.turns)
+  assert.equal(first.turns[0].replyId, '42')
+})
+
 test('opening a gate reads the settled snapshot and keeps the preceding choice context', () => {
   const source = conversation(4)
   const reader = createPredictionContextReader()
@@ -104,4 +115,20 @@ test('missing snapshot values and separate sessions cannot leak or churn prior c
   first.select({ nodes: [{ kind: 'user', content: [{ type: 'text', text: '会话一' }] }] }, true)
   assert.equal(second.read(), EMPTY_PREDICTION_CONTEXT)
   assert.equal(second.select(undefined, true), EMPTY_PREDICTION_CONTEXT)
+})
+
+test('the projection identifies the latest real user node without adding its sequence to wire turns', () => {
+  const reader = createPredictionContextReader()
+  const snapshot = seq => ({ nodes: [
+    { kind: 'user', seq: 1, content: [{ type: 'text', text: '继续' }] },
+    { kind: 'steering', anchorSeq: seq, data: { content: [{ type: 'text', text: '继续' }] } },
+    { kind: 'assistant', seq: 9, content: [{ type: 'text', text: '已完成' }] },
+  ] })
+  const first = reader.select(snapshot(5), true)
+  assert.equal(first.userSeq, 5)
+  const next = reader.select(snapshot(6), true)
+  assert.equal(next.userSeq, 6)
+  assert.equal(next.turns, first.turns)
+  assert.deepEqual(next.turns.at(-2), { role: 'user', text: '继续' })
+  assert.equal(reader.select({ nodes: [] }, true).userSeq, undefined)
 })

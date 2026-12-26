@@ -14,6 +14,8 @@
  *   0.1.2 rc the same old-shaped array exposed as `chat.legacy.nodes`
  *   2.0.x    `chatNode`-shaped `{ key, kind, anchorSeq, data }`, blocks under
  *            `data.blocks` (assistant) or `data.content` (user)
+ *   0.4.x    the same Chat snapshot, but the assistant view node is
+ *            `kind: 'assistant-step'` with `data: { blocks, finalNode, ... }`
  *
  * @module dsh-next-prompt/client/nodes
  */
@@ -23,6 +25,7 @@ import { buildPredictionContext, predictionText } from '../context.ts'
 export interface Turn {
   readonly role: 'user' | 'assistant'
   readonly text: string
+  readonly replyId?: string
   /** Present on assistant turns: the route that produced the message. */
   readonly provider?: string
   readonly model?: string
@@ -33,6 +36,7 @@ const EMPTY_NODES: readonly unknown[] = Object.freeze([])
 
 /** A node as any generation hands it over. */
 type NodeLike = {
+  key?: unknown
   kind?: unknown
   seq?: unknown
   anchorSeq?: unknown
@@ -58,6 +62,15 @@ export function nodeSeq(node: NodeLike): number {
   return typeof data?.seq === 'number' && Number.isFinite(data.seq) ? data.seq : 0
 }
 
+/** Local identity of the last real user node in this projection. Never put it on the wire. */
+export function lastUserSeq(nodes: readonly unknown[]): number | undefined {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i] as NodeLike | null | undefined
+    if (node?.kind === 'user' || node?.kind === 'steering') return nodeSeq(node)
+  }
+  return undefined
+}
+
 /** The node's content blocks across generations (data.blocks / data.content / content). */
 function blocksOf(node: NodeLike): readonly unknown[] {
   const data = node.data as { blocks?: unknown; content?: unknown } | undefined
@@ -80,11 +93,20 @@ function textOf(node: NodeLike): string {
   return predictionText(blocksOf(node))
 }
 
+/** Assistant view-node kinds: the older `assistant` and 0.4.x `assistant-step`. */
+function isAssistantKind(kind: unknown): boolean {
+  return kind === 'assistant' || kind === 'assistant-step'
+}
+
 /** The provider/model that produced an assistant node, when recorded. */
 function routeOf(node: NodeLike): { provider?: string; model?: string } {
-  const direct = node.providerMetadata as ProviderMetadataLike | undefined
-  const nested = (node.data as { providerMetadata?: ProviderMetadataLike } | undefined)?.providerMetadata
-  const meta = direct ?? nested
+  const data = node.data as {
+    providerMetadata?: ProviderMetadataLike
+    finalNode?: { providerMetadata?: ProviderMetadataLike }
+  } | undefined
+  const meta = (node.providerMetadata as ProviderMetadataLike | undefined)
+    ?? data?.providerMetadata
+    ?? data?.finalNode?.providerMetadata
   const provider = typeof meta?.provider === 'string' ? meta.provider : undefined
   const model = typeof meta?.model === 'string' ? meta.model : undefined
   return { ...(provider === undefined ? {} : { provider }), ...(model === undefined ? {} : { model }) }
@@ -99,10 +121,14 @@ export function toTurn(node: unknown): Turn | null {
   const n = node as NodeLike | null | undefined
   if (n === null || n === undefined) return null
   const kind = n.kind
-  if (kind !== 'user' && kind !== 'steering' && kind !== 'assistant') return null
+  if (kind !== 'user' && kind !== 'steering' && !isAssistantKind(kind)) return null
   const text = textOf(n)
   if (text === '') return null
-  if (kind === 'assistant') return { role: 'assistant', text, ...routeOf(n) }
+  if (isAssistantKind(kind)) {
+    const seq = nodeSeq(n)
+    const replyId = seq ? String(seq) : typeof n.key === 'string' ? n.key : undefined
+    return { role: 'assistant', text, ...routeOf(n), ...(replyId ? { replyId } : {}) }
+  }
   return { role: 'user', text }
 }
 
@@ -175,12 +201,13 @@ export function describeAssistantShape(nodes: readonly unknown[]): string {
   for (const raw of nodes) {
     const node = raw as Record<string, unknown> | null | undefined
     if (node === null || node === undefined) continue
-    const kind = node.kind ?? (node.data as Record<string, unknown> | undefined)?.kind
-    if (kind !== 'assistant') continue
     const data = node.data as Record<string, unknown> | undefined
+    const kind = node.kind ?? data?.kind
+    if (!isAssistantKind(kind)) continue
     const keys = Object.keys(node).join(',')
     const dataKeys = data === undefined ? '' : Object.keys(data).join(',')
-    const pm = node.providerMetadata ?? data?.providerMetadata
+    const finalNode = data?.finalNode as Record<string, unknown> | undefined
+    const pm = node.providerMetadata ?? data?.providerMetadata ?? finalNode?.providerMetadata
     const pmShape = pm === undefined ? 'none' : `{${Object.keys(pm as object).join(',')}}`
     return `assistant keys=[${keys}] data=[${dataKeys}] providerMetadata=${pmShape}`
   }

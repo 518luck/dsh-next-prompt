@@ -5,6 +5,15 @@ export interface ContextEntry {
   readonly text: string
 }
 
+/** Identify an exact reply within a session. Paging older history doesn't change
+ * a stable node id. Older snapshots without ids use the complete text projection. */
+export function replyKey(entries: readonly ContextEntry[], replyId?: string): string {
+  const last = entries.at(-1)
+  return replyId && last
+    ? JSON.stringify([replyId, last.role, last.text])
+    : JSON.stringify(entries.map(entry => [entry.role, entry.text]))
+}
+
 /**
  * Preserve the complete readable history. Window accounting belongs to the host
  * after it resolves the exact model, prompt and output reservation. The desktop

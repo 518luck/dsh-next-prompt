@@ -63,3 +63,24 @@ test('an image-only user message is retained honestly in the desktop fallback', 
     text: '[附件：1 张图片；图片内容未读取]',
   })
 })
+
+test('0.4.0 assistant-step Chat nodes project to role-tagged assistant turns', () => {
+  const node = {
+    kind: 'assistant-step',
+    anchorSeq: 3,
+    data: {
+      status: 'settled',
+      blocks: [
+        { kind: 'reasoning', text: '不算正文' },
+        { kind: 'text', text: '新版回答' },
+      ],
+      finalNode: { providerMetadata: { provider: 'p', model: 'm' } },
+    },
+  }
+  assert.deepEqual(toTurn(node), { role: 'assistant', text: '新版回答', provider: 'p', model: 'm', replyId: '3' })
+  assert.deepEqual(buildTurns([node]), [{ role: 'assistant', text: '新版回答', provider: 'p', model: 'm', replyId: '3' }])
+  assert.deepEqual(toTurn({ kind: 'assistant-step', data: { blocks: [{ kind: 'text', text: '无路由元数据' }] } }), {
+    role: 'assistant',
+    text: '无路由元数据',
+  })
+})

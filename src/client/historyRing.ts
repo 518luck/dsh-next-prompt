@@ -24,7 +24,7 @@ export function loadRing(): string[] {
     const raw = localStorage.getItem(RING_KEY)
     if (raw === null) return []
     const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : []
+    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string').slice(-RING_CAP) : []
   } catch {
     return []
   }
@@ -68,5 +68,6 @@ export function foldHistory(params: {
       appended = true
     }
   }
+  if (globalOn && history.length > RING_CAP) history.splice(0, history.length - RING_CAP)
   return appended
 }
