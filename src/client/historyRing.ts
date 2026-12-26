@@ -58,15 +58,21 @@ export function foldHistory(params: {
   readonly globalOn: boolean
 }): boolean {
   const { messages, seen, history, globalOn } = params
+  // The cap applies after the entire batch. Index bulk loads once instead
+  // of searching the growing list again for every prompt. An ordinary send
+  // only searches the existing, bounded ring.
+  const distinct = globalOn && messages.length > 1 ? new Set(history) : undefined
   let appended = false
   for (const message of messages) {
     if (seen.has(message.seq)) continue
     seen.add(message.seq)
     if (message.text === null) continue
-    if (globalOn ? !history.includes(message.text) : history[history.length - 1] !== message.text) {
-      history.push(message.text)
-      appended = true
-    }
+    if (globalOn) {
+      if (distinct ? distinct.has(message.text) : history.includes(message.text)) continue
+      distinct?.add(message.text)
+    } else if (history[history.length - 1] === message.text) continue
+    history.push(message.text)
+    appended = true
   }
   if (globalOn && history.length > RING_CAP) history.splice(0, history.length - RING_CAP)
   return appended

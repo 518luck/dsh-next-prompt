@@ -49,6 +49,23 @@ function rebuild(messages: readonly PromptMessage[], seen: Set<number>, ring?: s
   return next
 }
 
+/** Map the selected occurrence through inserted pages. Session history
+ * collapses consecutive duplicates, so looking up the text alone is ambiguous. */
+function pagedIndex(messages: readonly PromptMessage[], seen: ReadonlySet<number>, selected: number): number {
+  let oldIndex = -1
+  let newIndex = -1
+  let oldText: string | undefined
+  let newText: string | undefined
+  for (const { seq, text } of messages) {
+    if (text === null) continue
+    if (text !== newText) { newIndex++; newText = text }
+    if (!seen.has(seq)) continue
+    if (text !== oldText) { oldIndex++; oldText = text }
+    if (oldIndex === selected) return newIndex
+  }
+  return -1
+}
+
 /** Keep the history list fed and session-scoped. */
 export function useHistory(input: HistoryInput): { current: number | undefined } {
   const { sessionId, messages, newSession, historyRef, seenRef, browseRef } = input
@@ -104,8 +121,16 @@ export function useHistory(input: HistoryInput): { current: number | undefined }
     session.current.push(...fresh)
     if (lastSeq === undefined || fresh.some(message => message.seq < lastSeq)) {
       session.current.sort((a, b) => a.seq - b.seq)
-      historyRef.current = rebuild(session.current, seen, globalOn ? previous : undefined)
-      if (historyRef.current !== previous) browseRef.current = RESET_BROWSE
+      const browse = browseRef.current
+      // Capture the old sequence membership before rebuild updates it.
+      const localIndex = !globalOn && browse.index !== -1 ? pagedIndex(session.current, seen, browse.index) : -1
+      const next = rebuild(session.current, seen, globalOn ? previous : undefined)
+      historyRef.current = next
+      if (browse.lastSet !== null) {
+        const index = globalOn ? next.indexOf(browse.lastSet) : localIndex
+        // If the ring evicted this entry, ↓ must still restore the saved line.
+        browseRef.current = { ...browse, index: index < 0 ? next.length : index }
+      }
       return
     }
     const changed = foldHistory({ messages: fresh, seen, history: previous, globalOn })

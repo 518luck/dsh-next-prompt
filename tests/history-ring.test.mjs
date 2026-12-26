@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { foldHistory } from '../src/client/historyRing.ts'
+import { foldHistory, RING_CAP } from '../src/client/historyRing.ts'
 import { promptMessage, rawNodes } from '../src/client/nodes.ts'
 
 const user = (seq, text) => ({ kind: 'user', seq, content: [{ type: 'text', text }] })
@@ -70,6 +70,22 @@ test('global mode dedups against the whole ring', () => {
   foldHistory({ messages, seen, history, globalOn: true })
   // The ring outlives the session, so one entry per distinct prompt.
   assert.deepEqual(history, ['重复', '别的'])
+})
+
+test('bulk global recall indexes existing prompts once and caps after whole-batch deduplication', () => {
+  const messages = Array.from({ length: 1000 }, (_, seq) => ({ seq, text: String(seq) }))
+  const expected = messages.slice(-RING_CAP).map(message => message.text)
+  messages.push({ seq: 1000, text: '0' }, { seq: 1001, text: 'stored' }, { seq: 1002, text: null })
+  let reads = 0
+  const history = new Proxy(['stored'], { get(target, key) {
+    if (/^\d+$/.test(String(key))) reads++
+    return target[key]
+  } })
+  const seen = new Set()
+  assert.equal(foldHistory({ messages, history, globalOn: true, seen }), true)
+  assert.ok(reads <= 2 * messages.length, `expected linear reads, got ${reads}`)
+  assert.deepEqual(history, expected)
+  assert.equal(seen.size, messages.length)
 })
 
 test('rawNodes reads every snapshot shape the harness has shipped', () => {

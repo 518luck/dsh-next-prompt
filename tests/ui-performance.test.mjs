@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { attachLearning, flushLearning } from './learning-host.mjs'
 
 // A deterministic DOM boundary counts actual calls made by the production
 // overlay/panel modules. It does not implement their scheduling or rendering.
-const counts = { created: 0, text: 0, rect: 0, overlayRect: 0, computedStyle: 0, minHeight: 0, status: 0, observes: 0, active: 0, aborted: 0, returned: 0 }
+const counts = { created: 0, text: 0, traceReads: 0, controls: 0, rect: 0, overlayRect: 0, computedStyle: 0, minHeight: 0, status: 0, observes: 0, active: 0, aborted: 0, returned: 0 }
 const frames = new Map()
 const observers = new Set()
 let frameId = 0
-const resetCounts = () => { for (const key of ['created', 'text', 'rect', 'overlayRect', 'computedStyle', 'minHeight']) counts[key] = 0 }
+const resetCounts = () => { for (const key of ['created', 'text', 'traceReads', 'controls', 'rect', 'overlayRect', 'computedStyle', 'minHeight']) counts[key] = 0 }
 class Events {
   listeners = new Map()
   addEventListener(type, fn) { const set = this.listeners.get(type) ?? new Set(); set.add(fn); this.listeners.set(type, set) }
@@ -42,7 +44,10 @@ class Element extends Events {
     }
   }
   set textContent(value) { counts.text += 1; this._text = value; for (const child of this.children) child.parentElement = null; this.children = [] }
-  get textContent() { return this._text + this.children.map(child => child.textContent).join('') }
+  get textContent() {
+    if (this.className === 'dsh-np-trace-text') counts.traceReads += 1
+    return this._text + this.children.map(child => child.textContent).join('')
+  }
   appendChild(child) {
     if (child.tagName === '#FRAGMENT') { for (const item of [...child.children]) this.appendChild(item); return child }
     child.remove()
@@ -60,6 +65,7 @@ class Element extends Events {
   matches(selector) {
     if (selector.includes(',')) return selector.split(',').some(part => this.matches(part.trim()))
     if (selector.startsWith('.')) return this.classList.contains(selector.slice(1))
+    if (selector.startsWith('[role="')) return selector === `[role="${this.role}"]`
     const tagAndData = /^(\w+)?\[data-([\w-]+)(?:="([^"]*)")?\]$/.exec(selector)
     if (tagAndData) {
       const [, tag, name, value] = tagAndData
@@ -181,6 +187,50 @@ function flushFrame() { const queued = [...frames.values()]; frames.clear(); for
 async function settle() { for (let i = 0; i < 8; i += 1) { await Promise.resolve(); if (frames.size) flushFrame() } }
 function emit(frame) { latest = frame; for (const subscription of subscriptions) subscription.push(frame) }
 function setup() { document.hidden = false; document.activeElement = document.body; setActiveBridge(bridge); installStyle(); setTab('prediction') }
+
+// Mount the real composer, prediction hook and panel together for a settled reply.
+// Only a single React render is needed. Drive the debounce with the test clock.
+const hooks = 'data:text/javascript,' + encodeURIComponent(`
+  export const cleanups = []
+  export const useEffect = f => cleanups.push(f())
+  export const useRef = current => ({ current })
+  export const useMemo = f => f()
+  export const useCallback = f => f
+  export const useSyncExternalStore = (_, read) => read()
+`)
+const loader = registerHooks({
+  resolve(id, context, next) {
+    return id === 'react' ? { shortCircuit: true, url: hooks } : next(id, context)
+  },
+  load(url, context, next) {
+    if (url.endsWith('/NextPrompt.tsx')) return { shortCircuit: true, format: 'module-typescript', source: readFileSync(new URL(url), 'utf8') }
+    return next(url, context)
+  },
+})
+const { NextPrompt } = await import('../src/client/NextPrompt.tsx')
+const { cleanups } = await import(hooks)
+loader.deregister()
+
+function mountComposer(t, sessionId, host, predict) {
+  window.setTimeout = window.requestAnimationFrame
+  window.clearTimeout = window.cancelAnimationFrame
+  t.after(() => {
+    for (const off of cleanups.splice(0)) off?.()
+    delete window.setTimeout
+    delete window.clearTimeout
+  })
+  document.activeElement = host
+  setActiveBridge({ ...bridge, predict, async cachedPrediction() {} })
+  NextPrompt({
+    sessionId, inputActions: { setDraft: assert.fail },
+    useInput: read => read({ phase: 'plain', draft: host.value }),
+    useChat: read => read({ nodes: [
+      { kind: 'user', seq: 1, content: [{ type: 'text', text: '检查服务' }] },
+      { kind: 'assistant', seq: 2, blocks: [{ kind: 'text', text: '服务正常' }] },
+    ] }),
+  })
+}
+
 const { mountAssistantSettings } = await import('../src/client/tracePanelView.ts')
 let settings
 let pickers
@@ -189,7 +239,7 @@ function openSettings() {
   settings = new Element()
   settings.className = 'dsh-np-settings'
   document.body.appendChild(settings)
-  disposeSettings = mountAssistantSettings(settings, next => { pickers = next })
+  disposeSettings = mountAssistantSettings(settings, next => { counts.controls += 1; pickers = next })
   return settings
 }
 function closeSettings() {
@@ -237,9 +287,35 @@ test('100 scroll events coalesce to one rect read and zero text reconstruction',
   assert.equal(counts.minHeight, 0, 'observer feedback cannot rewrite identical minHeight')
 })
 
-test('panel focus and placement follow the selected composer when two sessions are open', async () => {
+test('closing a dialog and opening the gear previews the cached reply without enabling hidden acceptance', async t => {
   setup()
-  const { editorHost } = await import('../src/client/editor.ts')
+  let calls = 0
+  const text = '再核对一下接口返回。'
+  mountComposer(t, 'main', editor, async () => { calls++; return { text } })
+  await settle()
+  assert.equal(document.querySelector('.dsh-np-text').textContent, text)
+  const dialog = new Element('dialog')
+  document.body.append(dialog)
+  for (const observer of observers) observer.fn([{ type: 'childList', target: document.body, addedNodes: [dialog] }])
+  dialog.remove()
+  document.activeElement = document.body
+  assert.equal(document.querySelector('.dsh-np-suggest'), null)
+  openTrace()
+  await settle()
+  assert.equal(panelNode().querySelector('.dsh-np-prediction-text').textContent, text)
+  document.emit('keydown', { key: 'Tab', target: document.body })
+  document.emit('keydown', { key: 'Escape' }) // close the panel
+  document.activeElement = editor
+  card.emit('focusin', { target: editor })
+  assert.equal(document.querySelector('.dsh-np-text').textContent, text)
+  document.emit('keydown', { key: 'Escape', target: editor }) // explicitly dismiss the suggestion
+  openTrace()
+  await settle()
+  assert.equal(panelNode().querySelector('.dsh-np-prediction-text').textContent, '暂无建议')
+  assert.equal(calls, 1)
+})
+
+function embeddedComposer(t) {
   const other = new Element()
   other.dataset.composerCard = ''
   other.dataset.conversationSession = 'embedded'
@@ -250,46 +326,92 @@ test('panel focus and placement follow the selected composer when two sessions a
   gear.rect = { left: 450, top: 580, width: 28, height: 28 }
   other.append(otherEditor, gear)
   document.body.appendChild(other)
-  try {
-    setSessionId('embedded')
-    openTrace()
-    await settle()
-    assert.equal(panelNode().style.left, '450px')
-    document.activeElement = panelNode().querySelector('.dsh-np-retry')
-    assert.equal(editorHost('embedded'), otherEditor)
-    assert.equal(editorHost('other'), null)
-  } finally {
-    document.activeElement = document.body
-    other.remove()
-  }
+  t.after(() => { other.remove(); document.activeElement = document.body })
+  return otherEditor
+}
+
+test('panel focus and placement follow the selected composer when two sessions are open', async t => {
+  setup()
+  const { editorHost } = await import('../src/client/editor.ts')
+  const otherEditor = embeddedComposer(t)
+  setSessionId('embedded')
+  openTrace()
+  await settle()
+  assert.equal(panelNode().style.left, '450px')
+  document.activeElement = panelNode().querySelector('.dsh-np-retry')
+  assert.equal(editorHost('embedded'), otherEditor)
+  assert.equal(editorHost('other'), null)
 })
 
-test('settings owns the four configuration pages without opening a trace stream', async () => {
+async function refreshWhileUnfocused(t, draft) {
+  setup()
+  const second = embeddedComposer(t)
+  second.value = draft
+  const response = Promise.withResolvers()
+  let signal
+  mountComposer(t, 'embedded', second, (request, abort) => {
+    if (request.mode === 'auto') return Promise.resolve({ text: '原来的建议' })
+    signal = abort
+    return response.promise
+  })
+  openTrace()
+  await settle()
+  panelNode().querySelector('.dsh-np-retry').emit('click')
+  assert.equal(signal.aborted, false)
+  document.activeElement = editor
+  document.emit('pointerdown', { target: editor })
+  showSuggestion('主会话的建议', editor)
+  response.resolve({ text: '嵌入会话的新建议' })
+  await settle()
+  assert.equal(signal.aborted, false)
+  assert.equal(document.querySelector('.dsh-np-text').textContent, '主会话的建议')
+  document.activeElement = second
+  second.parentElement.emit('focusin', { target: second })
+  openTrace()
+  await settle()
+  assert.equal(panelNode().querySelector('.dsh-np-prediction-text').textContent, '嵌入会话的新建议')
+  assert.equal(second.value, draft)
+  if (!draft) assert.equal(document.querySelector('.dsh-np-text').textContent, '嵌入会话的新建议')
+}
+
+test('switching focus during manual refresh retains the result without touching a draft', t => refreshWhileUnfocused(t, '我的草稿'))
+test('switching focus during manual refresh delays painting until the empty editor regains focus', t => refreshWhileUnfocused(t, ''))
+
+test('settings combines input and learning in one of three pages without opening a trace stream', async () => {
   setup()
   const panel = openSettings()
   await settle()
   const tabs = panel.querySelectorAll('.dsh-np-tab')
   const panes = panel.querySelectorAll('.dsh-np-pane')
-  assert.deepEqual(tabs.map(tab => tab.textContent), ['预测设置', '输入辅助', '偏好学习', '数据与隐私'])
-  assert.equal(tabs[0].querySelector('svg').getAttribute('stroke'), 'currentColor')
-  assert.equal(tabs[2].querySelector('svg').getAttribute('viewBox'), '0 0 300 300')
+  assert.deepEqual(tabs.map(tab => tab.textContent), ['预测设置', '输入与偏好', '数据与隐私'])
+  assert.deepEqual(tabs.map(tab => tab.dataset.tab), ['model', 'input', 'privacy'])
+  assert.equal(panes.length, tabs.length)
+  for (const tab of tabs) assert.equal(tab.querySelector('svg').getAttribute('stroke'), 'currentColor')
   assert.equal(panes[0].querySelector('select'), null)
   assert.deepEqual(panes[0].querySelectorAll('.dsh-np-picker'), [pickers.model.host, pickers.effort.host])
   assert.equal(panes[0].querySelector('.dsh-np-temperature').type, 'range')
-  const helpers = panes[1].querySelectorAll('.dsh-np-helper-switch')
+  assert.equal(panes[1].children.length, 0, 'input settings wait for the first visit')
+  assert.equal(panes[2].children.length, 0, 'privacy settings wait for the first visit')
+  tabs[1].emit('click')
+  assert.deepEqual(panes[1].querySelectorAll('h3').map(h => h.textContent), ['输入辅助', '偏好学习'])
+  const helpers = panes[1].querySelector('.dsh-np-assistance').querySelectorAll('.dsh-np-helper-switch')
   assert.deepEqual(helpers.map(button => button.getAttribute('aria-label')),
     ['显示按键提示', '方向键召回历史', '跨会话历史记忆'])
+  assert.ok(panes[1].querySelector('.dsh-np-learning').querySelector('.dsh-np-learning-switch'))
+  assert.equal(panes[1].querySelectorAll('.dsh-np-toggle').length, 4)
   assert.equal(panel.querySelector('.dsh-np-preview'), null)
-  for (const index of [1, 2, 3, 0]) {
+  for (const index of [2, 1, 0]) {
     tabs[index].emit('click')
     await settle()
     assert.equal(tabs[index].getAttribute('aria-pressed'), 'true')
     assert.deepEqual(panes.filter(p => p.style.display !== 'none'), [panes[index]])
     assert.equal(pickers === null, index !== 0)
   }
-  tabs[3].emit('click')
-  const metrics = panes[3].querySelector('.dsh-np-metrics-toggle')
-  const capture = panes[3].querySelector('.dsh-np-contexts-toggle')
+  assert.equal(panes[1].querySelector('.dsh-np-helper-switch'), helpers[0], 'returning to a page reuses its controls')
+  assert.equal(panel.querySelectorAll('.dsh-np-setting-tip').length, 1)
+  tabs[2].emit('click')
+  const metrics = panes[2].querySelector('.dsh-np-metrics-toggle')
+  const capture = panes[2].querySelector('.dsh-np-contexts-toggle')
   assert.equal(capture.getAttribute('aria-checked'), 'false')
   capture.emit('click')
   await settle()
@@ -640,18 +762,75 @@ test('Chinese trace groups interleaved checks and updates raw hover text when re
   assert.equal(rows[0].title, raw)
   assert.match(rows[0].textContent, /0 ms已复用本轮预测/)
   assert.doesNotMatch(log.textContent, /7 次|预测触发检查/)
+  const replacement = { active: false, startedAt: 100, events: [{ t: 0, text: 'prediction cancelled' }] }
+  updatePanel(replacement)
+  flushFrame()
+  assert.match(rows[0].textContent, /0 ms预测已取消/, 'a rolling log may replace events without changing length')
+  updatePanel({ ...replacement, events: [{ t: 42, text: 'prediction cancelled' }] })
+  flushFrame()
+  assert.match(rows[0].textContent, /42 ms预测已取消/)
+  setTranslator(key => key === 'trace.locale' ? 'en' : key)
+  const translated = { ...panelStatus(), reasoning: 'updated' }
+  updatePanel(translated)
+  flushFrame()
+  assert.match(rows[0].textContent, /42 msprediction cancelled/)
+  updatePanel(null)
+  flushFrame()
+  assert.equal(log.querySelectorAll('.dsh-np-trace-line').length, 0)
+  updatePanel(translated)
+  flushFrame()
+  assert.equal(log.querySelectorAll('.dsh-np-trace-line').length, 1)
 })
 
-test('learning page reflects new samples, switches dimensions and confirms before clearing host data', async t => {
+test('input options and learning stay independent and switching tabs cancels a pending learning reset', async t => {
+  const host = await attachLearning(t)
+  setup()
+  const original = getPrefs().globalHistory
+  t.after(() => setPref('globalHistory', original))
+  const panel = openSettings()
+  const input = panel.querySelector('button[data-tab="input"]')
+  input.emit('click')
+  await settle()
+  const history = panel.querySelectorAll('.dsh-np-helper-switch')[2]
+  const learning = panel.querySelector('.dsh-np-learning')
+  const toggle = learning.querySelector('.dsh-np-learning-switch')
+  const warning = learning.querySelector('.dsh-np-confirm')
+  toggle.emit('click')
+  await flushLearning()
+  await settle()
+  assert.equal(getPrefs().globalHistory, original)
+  learnPreferences('instruction', 'verify', 'implementation')
+  await flushLearning()
+  await settle()
+  const changes = host.requests.length
+  history.emit('click')
+  await settle()
+  assert.equal(getPrefs().globalHistory, !original)
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  assert.equal(learningSummary().intent.total, 1)
+  toggle.emit('click')
+  assert.notEqual(warning.style.display, 'none')
+  panel.querySelector('button[data-tab="model"]').emit('click')
+  input.emit('click')
+  await settle()
+  assert.equal(warning.style.display, 'none')
+  assert.equal(history.getAttribute('aria-checked'), String(!original))
+  assert.equal(learningSummary().intent.total, 1)
+  assert.equal(host.requests.length, changes)
+})
+
+test('learning section reflects new samples, switches dimensions and confirms before clearing host data', async t => {
   await attachLearning(t)
   setup()
   const panel = openSettings()
   await settle()
-  panel.querySelector('button[data-tab="learning"]').emit('click')
+  panel.querySelector('button[data-tab="input"]').emit('click')
   await settle()
   const toggle = panel.querySelector('.dsh-np-learning-switch')
   const table = panel.querySelector('.dsh-np-counts')
-  const warning = panel.querySelector('.dsh-np-confirm')
+  const body = table.querySelector('tbody')
+  assert.equal(body.children.length, 0, 'disabled learning allocates no sample rows')
+  const warning = panel.querySelector('.dsh-np-learning').querySelector('.dsh-np-confirm')
   const [cancel, confirm] = warning.querySelectorAll('button')
   assert.equal(toggle.getAttribute('aria-checked'), 'false')
   assert.doesNotMatch(panel.textContent, /学习方式|帮我跑一下测试/)
@@ -662,11 +841,13 @@ test('learning page reflects new samples, switches dimensions and confirms befor
   assert.equal(toggle.getAttribute('aria-checked'), 'true')
   assert.notEqual(panel.querySelector('.dsh-np-learning-data').style.display, 'none')
   assert.match(table.textContent, /所有场景暂无记录0/)
+  assert.equal(body.children.length, 1, 'the empty distribution only needs its total')
   assert.equal(panel.querySelector('.dsh-np-learning-data').querySelector('.dsh-np-note'), null)
   for (let i = 0; i < 3; i++) learnPreferences('instruction', 'verify', 'implementation')
   await flushLearning()
   await settle()
   assert.match(table.textContent, /完成修改验证 3 条（100%）3/)
+  assert.equal(body.children.length, 2, 'only populated categories allocate rows')
   panel.querySelectorAll('.dsh-np-segment')[1].emit('click')
   await settle()
   assert.match(table.textContent, /验证指令 3 条（100%）3/)
@@ -685,6 +866,7 @@ test('learning page reflects new samples, switches dimensions and confirms befor
   await settle()
   assert.equal(toggle.getAttribute('aria-checked'), 'false')
   assert.equal(panel.querySelector('.dsh-np-learning-data').style.display, 'none')
+  assert.equal(body.children.length, 0)
   toggle.emit('click')
   await flushLearning()
   await settle()
@@ -700,6 +882,7 @@ test('status bursts preserve controls, unsaved prompt, focus, details and scroll
   updatePanel({ active: false, events: [] })
   await settle()
   assert.ok(!panel.textContent.includes('是否思考'))
+  assert.equal(panel.querySelector('.dsh-np-details'), null, 'the compact view defers trace DOM until first inspection')
   setTab('trace')
   flushFrame()
   assert.equal(panel.querySelector('.dsh-np-details').style.display, 'none')
@@ -722,8 +905,7 @@ test('status bursts preserve controls, unsaved prompt, focus, details and scroll
   for (let i = 0; i < 100; i += 1) updatePanel({ ...status, events: status.events.map(event => ({ ...event })) })
   assert.equal(frames.size, 0, 'identical wire snapshots schedule no render')
   for (let i = 0; i < 100; i += 1) updatePanel({ ...status, reasoning: `reasoning ${i}` })
-  assert.equal(frames.size, 1)
-  flushFrame()
+  assert.equal(frames.size, 0, 'the compact view ignores reasoning updates')
   assert.equal(counts.created, 0, 'status updates create no settings DOM')
   assert.equal(settingsPage.querySelector('textarea'), prompt)
   assert.equal(prompt.value, '尚未保存的编辑内容')
@@ -733,8 +915,15 @@ test('status bursts preserve controls, unsaved prompt, focus, details and scroll
   assert.equal(advanced.open, true, 'stream updates preserve the advanced editor disclosure')
   setTab('trace')
   flushFrame()
+  assert.equal(details.querySelector('pre').textContent, 'reasoning 99', 'opening the trace paints the latest hidden update')
   const first = panel.querySelector('.dsh-np-trace-line')
   resetCounts()
+  for (let i = 0; i < 100; i += 1) updatePanel({ ...status, events: structuredClone(status.events), reasoning: `next ${i}` })
+  assert.equal(frames.size, 1, 'visible trace updates still coalesce')
+  flushFrame()
+  assert.equal(details.querySelector('pre').textContent, 'next 99')
+  assert.equal(counts.traceReads, 0, 'cloned logs leave existing rows alone')
+  assert.equal(counts.controls, 0, 'reasoning updates do not call into React settings')
   updatePanel({ ...status, events: [...status.events, { t: 2, text: 'next' }] })
   flushFrame()
   assert.equal(panel.querySelector('.dsh-np-trace-line'), first)
@@ -821,6 +1010,201 @@ test('an open panel recovers from late bridge setup and ignores old model lists'
   await settle()
   assert.deepEqual(pickers.model.options.map(option => option.label), ['跟随会话', 'current'])
   assert.deepEqual(pickers.effort.options.map(option => option.id), ['', 'medium'])
+})
+
+test('all three settings pages put help directly on label text without permanent icons or explanations', async t => {
+  await attachLearning(t)
+  setup()
+  setTranslator(key => zh[key])
+  t.after(() => setTranslator(key => key))
+  const panel = openSettings()
+  await settle()
+  assert.ok(!panel.querySelector('.dsh-np-shortcuts'), 'shortcut instructions belong in help')
+  assert.equal(panel.listenerCount(), 5, 'all labels share one set of host listeners')
+  assert.match(document.head.textContent, /\.dsh-np-help\s*\{[^}]*cursor:\s*help\b/)
+  const [model, combined, privacy] = panel.querySelectorAll('.dsh-np-pane')
+  function checkHelp(pane, labels) {
+    const targets = pane.querySelectorAll('.dsh-np-help')
+    assert.equal(panel.listenerCount(), 5, 'visiting new pages adds no listeners')
+    assert.ok(targets.every(target => target.listenerCount() === 0))
+    assert.ok(targets.every(target => target.textContent && target.tagName !== 'BUTTON' && !target.querySelector('svg')))
+    assert.ok(!pane.querySelectorAll('button').some(button => button.getAttribute('aria-label')?.endsWith('说明')))
+    for (const label of labels) {
+      const matches = targets.filter(target => target.textContent === label)
+      assert.equal(matches.length, 1, label)
+      const [target] = matches
+      const help = target.getAttribute('aria-description')
+      assert.ok(help?.trim(), label)
+      assert.ok(!pane.textContent.includes(help), label + ' should not have an inline copy of its help')
+    }
+  }
+  checkHelp(model, ['启用预测', '预测模型', '生成参数', '推理强度', '温度', '系统提示词'])
+  assert.doesNotMatch(model.textContent, /自动预测和手动刷新共用|YAML 中的 previous/)
+  panel.querySelector('button[data-tab="input"]').emit('click')
+  const input = combined.querySelector('.dsh-np-assistance')
+  const learning = combined.querySelector('.dsh-np-learning')
+  checkHelp(input, ['输入辅助', '显示按键提示', '方向键召回历史', '跨会话历史记忆'])
+  assert.match(input.querySelector('.dsh-np-switch-row').querySelector('.dsh-np-help').getAttribute('aria-description'), /Tab.*Esc.*Shift\+Space/s)
+  assert.doesNotMatch(input.textContent, /首次接受预测后|输入前缀后|上限 200 条/)
+  learning.querySelector('.dsh-np-learning-switch').emit('click')
+  await flushLearning()
+  await settle()
+  checkHelp(learning, ['偏好学习', '跨会话学习', '场景与意图', '意图与表达', '上一条回复', '意图分布', '样本数'])
+  assert.doesNotMatch(learning.textContent, /共享分类计数|不保存消息原文/)
+  const sourceHelp = () => learning.querySelector('.dsh-np-source').querySelector('.dsh-np-help').getAttribute('aria-description')
+  const byScene = sourceHelp()
+  const dimension = learning.querySelectorAll('.dsh-np-segment')[1]
+  const text = dimension.querySelector('.dsh-np-help')
+  focusWithKeyboard(dimension)
+  assert.equal(panel.querySelector('.dsh-np-setting-tip').textContent, text.getAttribute('aria-description'))
+  helpEvent(dimension, 'blur')
+  // The mock DOM dispatches to one element at a time. Simulate propagation to the button.
+  const click = { preventDefault: assert.fail, stopPropagation: assert.fail }
+  helpEvent(text, 'click', click)
+  dimension.emit('click', click)
+  checkHelp(learning, ['消息意图', '表达分布', '样本数'])
+  assert.notEqual(sourceHelp(), byScene, 'changing the dimension must also update the header help')
+  focusWithKeyboard(learning.querySelector('.dsh-np-source').querySelector('.dsh-np-help'))
+  assert.equal(panel.querySelector('.dsh-np-setting-tip').textContent, sourceHelp())
+  panel.querySelector('button[data-tab="privacy"]').emit('click')
+  await settle()
+  checkHelp(privacy, ['记录采纳数据', '保存完整预测上下文和建议', '本机磁盘占用', '预测记录', '采纳统计（含旧日志）'])
+  const details = privacy.querySelectorAll('.dsh-np-help').map(target => target.getAttribute('aria-description')).join('\n')
+  assert.match(details, /敏感/)
+  assert.match(details, /~\/\.dsh\/dsh-next-prompt\//)
+  assert.doesNotMatch(privacy.textContent, /本机统计展示|在本机保存每次预测|自动删除最旧的记录/)
+})
+
+// The mock dispatches to one node at a time. Deliver capture events to the
+// settings root with the actual descendant as the target.
+function helpEvent(target, type, event = {}) {
+  target.closest('.dsh-np-settings').emit(type, { target, ...event })
+}
+function focusWithKeyboard(element) {
+  element.matches = selector => selector === ':focus-visible' || Element.prototype.matches.call(element, selector)
+  helpEvent(element, 'focus')
+  delete element.matches
+}
+
+test('root help listeners use capture for non-bubbling events and clean up on remount', () => {
+  setup()
+  const host = new Element()
+  const listeners = new Map()
+  host.addEventListener = (type, fn, capture) => {
+    assert.equal(capture, true, type)
+    assert.ok(!listeners.has(type))
+    listeners.set(type, fn)
+  }
+  host.removeEventListener = (type, fn, capture) => {
+    assert.equal(capture, true, type)
+    assert.equal(listeners.get(type), fn)
+    listeners.delete(type)
+  }
+  for (let i = 0; i < 2; i++) {
+    const dispose = mountAssistantSettings(host, () => {})
+    assert.deepEqual([...listeners.keys()].sort(), ['blur', 'click', 'focus', 'mouseenter', 'mouseleave'])
+    dispose()
+    assert.equal(listeners.size, 0)
+  }
+})
+
+test('hovering text shows one tooltip until mouseleave, with keyboard and disclosure support', async t => {
+  setup()
+  setTranslator(key => zh[key])
+  let pending
+  window.setTimeout = fn => { pending = fn; return 1 }
+  window.clearTimeout = () => { pending = undefined }
+  Element.prototype.showPopover = function () { this.open = true }
+  Element.prototype.hidePopover = function () { this.open = false }
+  t.after(() => {
+    setTranslator(key => key)
+    delete window.setTimeout
+    delete window.clearTimeout
+    delete Element.prototype.showPopover
+    delete Element.prototype.hidePopover
+  })
+  const panel = openSettings()
+  await settle()
+  const pane = panel.querySelector('.dsh-np-pane')
+  const labels = pane.querySelectorAll('.dsh-np-help')
+  assert.ok(labels.length > 0)
+  const tips = panel.querySelectorAll('.dsh-np-setting-tip')
+  assert.equal(tips.length, 1)
+  const [tip] = tips
+  assert.equal(tip.getAttribute('role'), 'tooltip')
+  const hover = label => helpEvent(label, 'mouseenter', { clientX: 100, clientY: 130 })
+  hover(pane.querySelector('.dsh-np-settings-enable'))
+  hover(pane.querySelector('.dsh-np-temperature'))
+  hover(pickers.effort.host)
+  assert.equal(pending, undefined)
+  const [first] = labels
+  hover(first)
+  helpEvent(first, 'mouseleave')
+  assert.equal(pending, undefined)
+  for (const label of labels) {
+    hover(label)
+    assert.equal(tip.open, false)
+    pending()
+    assert.equal(tip.open, true)
+    assert.equal(tip.textContent, label.getAttribute('aria-description'))
+    helpEvent(label, 'mouseleave')
+    assert.equal(tip.open, false)
+  }
+  assert.equal(first.tabIndex, 0)
+  helpEvent(first, 'focus')
+  assert.equal(tip.open, false, 'mouse focus does not open keyboard help')
+  focusWithKeyboard(first)
+  assert.equal(tip.open, true)
+  document.emit('keydown', { key: 'Escape', target: first })
+  assert.equal(tip.open, false)
+  helpEvent(first, 'blur')
+  const promptHelp = labels.find(label => label.textContent === '系统提示词')
+  const summary = promptHelp.closest('summary')
+  assert.ok(summary)
+  hover(summary)
+  assert.equal(pending, undefined, 'the surrounding disclosure is not a hover target')
+  focusWithKeyboard(summary)
+  assert.equal(tip.textContent, promptHelp.getAttribute('aria-description'))
+  helpEvent(promptHelp, 'click', { preventDefault: assert.fail, stopPropagation: assert.fail })
+  assert.equal(tip.open, false, 'click dismisses help without canceling the native disclosure')
+  hover(first)
+  pending()
+  assert.equal(tip.open, true)
+  panel.querySelector('button[data-tab="input"]').emit('click')
+  assert.equal(tip.open, false)
+  const inputHelp = panel.querySelectorAll('.dsh-np-pane')[1].querySelector('.dsh-np-help')
+  focusWithKeyboard(inputHelp)
+  assert.equal(tip.textContent, inputHelp.getAttribute('aria-description'))
+  helpEvent(inputHelp, 'blur')
+  assert.equal(tip.open, false)
+  hover(inputHelp)
+  assert.ok(pending)
+  panel.querySelector('button[data-tab="model"]').emit('click')
+  assert.equal(pending, undefined, 'switching pages cancels pending hover')
+  hover(first)
+  closeSettings()
+  assert.equal(pending, undefined)
+  assert.equal(panel.listenerCount(), 0)
+})
+
+test('settings help remains available without the Popover API and is released on close', async () => {
+  setup()
+  const panel = openSettings()
+  await settle()
+  const tip = panel.querySelector('.dsh-np-setting-tip')
+  const label = panel.querySelector('.dsh-np-help')
+  assert.ok(tip && label)
+  assert.equal(tip.style.display, 'none')
+  focusWithKeyboard(label)
+  assert.notEqual(tip.style.display, 'none')
+  assert.equal(tip.textContent, label.getAttribute('aria-description'))
+  helpEvent(label, 'blur')
+  assert.equal(tip.style.display, 'none')
+  focusWithKeyboard(label)
+  closeSettings()
+  assert.equal(tip.style.display, 'none')
+  assert.equal(tip.isConnected, false)
+  assert.equal(panel.listenerCount(), 0)
 })
 
 test('prediction settings group the current model separately from generation parameters and the system prompt', async () => {
@@ -944,6 +1328,31 @@ test('a failed route lookup can reuse tiers from the matching model list', async
   assert.ok(pickers.effort.options.some(option => option.id === 'high'))
 })
 
+test('settings refresh for fallback route metadata but ignore unrelated stream updates', async () => {
+  setup()
+  setActiveBridge({
+    ...bridge,
+    async models() { return [] },
+    async routeInfo() { return { efforts: [], error: 'lookup failed' } },
+  })
+  openSettings()
+  await settle()
+  const run = { active: true, sessionProvider: 'a', sessionModel: 'flash', provider: 'a', model: 'flash', efforts: ['low'], events: [] }
+  updatePanel(run)
+  await settle()
+  assert.equal(pickers.effort.options[1].id, 'low')
+  updatePanel({ ...structuredClone(run), reasoning: 'new token' })
+  assert.equal(frames.size, 0)
+  document.hidden = true
+  document.emit('visibilitychange')
+  updatePanel({ ...run, efforts: ['high'] })
+  assert.equal(frames.size, 0)
+  document.hidden = false
+  document.emit('visibilitychange')
+  await settle()
+  assert.equal(pickers.effort.options[1].id, 'high')
+})
+
 test('another session taking over the status stream cannot strand a running trace', async () => {
   setup()
   setSessionId('a')
@@ -998,6 +1407,38 @@ test('advanced settings keep the prompt editor and configuration viewer without 
   assert.ok(panel.contains(pickers.config.host))
   assert.ok(panel.contains(pickers.model.host))
   assert.ok(panel.contains(pickers.effort.host))
+})
+
+test('the old JSON template stays in the local backup and a focused editor respects changes from another window', async () => {
+  setup()
+  const key = 'dsh-next-prompt.prefs'
+  const initial = stored.get(key)
+  const old = 'OUTPUT STRICT JSON ONLY:\n{"candidates":[],"selected":0}'
+  const replace = value => {
+    if (value === undefined) stored.delete(key)
+    else stored.set(key, value)
+    window.emit('storage', { key })
+  }
+  try {
+    replace(JSON.stringify({ version: 3, data: { promptOverride: old } }))
+    const panel = openSettings()
+    await settle()
+    const prompt = panel.querySelector('.dsh-np-prompt-block')
+    const field = prompt.querySelector('textarea')
+    assert.equal(field.value, DEFAULT_SETTINGS.prompt)
+    assert.equal(prompt.querySelector('.dsh-np-pre').textContent, old)
+    assert.equal(prompt.querySelector('.dsh-np-help').textContent, '查看旧版提示词备份（仅本机）')
+    assert.doesNotMatch(pickers.config.read(), /OUTPUT STRICT JSON ONLY/)
+    document.activeElement = field
+    replace(JSON.stringify({ version: 6, data: { promptOverride: '另一个窗口的提示词', legacyPrompt: old } }))
+    await settle()
+    field.blur()
+    assert.equal(field.value, '另一个窗口的提示词')
+    assert.equal(getPrefs().promptOverride, field.value)
+  } finally {
+    closeSettings()
+    replace(initial)
+  }
 })
 
 test('the preview reflects saved temperature and prompt edits, and reset restores only the prompt', async () => {
@@ -1107,4 +1548,108 @@ test('panel distinguishes context window usage from total work and result cache 
   await settle()
   assert.match(panel.textContent, /无新增模型调用/)
   assert.doesNotMatch(panel.textContent, /累计输入 999/)
+})
+
+test('page mutation observation lives only as long as a visible suggestion', async t => {
+  setup()
+  const { showPending } = await import('../src/client/overlay.ts')
+  const watchers = () => [...observers].filter(observer => observer instanceof MutationObserver)
+  assert.equal(watchers().length, 0)
+  assert.equal(showPending(editor), true)
+  assert.equal(watchers().length, 0, 'a pending request needs no page mutation callbacks')
+  assert.equal(showSuggestion('继续核对', editor), true)
+  assert.equal(watchers().length, 1)
+  document.hidden = true
+  document.emit('visibilitychange')
+  assert.equal(watchers().length, 0)
+  document.hidden = false
+  document.emit('visibilitychange')
+  assert.equal(watchers().length, 1)
+  hideSuggestion()
+  assert.equal(watchers().length, 0)
+  const other = new Textarea()
+  card.append(other)
+  t.after(() => other.remove())
+  assert.equal(showSuggestion('换个编辑器', other), true)
+  other.remove()
+  for (const observer of watchers()) observer.fn([])
+  assert.equal(document.querySelector('.dsh-np-suggest'), null)
+  assert.equal(watchers().length, 0)
+})
+
+test('scroll and resize listeners belong to visible surfaces, shared across panel and suggestion', async () => {
+  setup()
+  const listeners = () => ['scroll', 'resize'].map(type => window.listeners.get(type)?.size ?? 0)
+  assert.deepEqual(listeners(), [0, 0])
+  showSuggestion('看一下', editor)
+  assert.deepEqual(listeners(), [1, 1])
+  openTrace()
+  await settle()
+  assert.deepEqual(listeners(), [1, 1])
+  hideSuggestion()
+  assert.deepEqual(listeners(), [1, 1])
+  document.hidden = true
+  document.emit('visibilitychange')
+  assert.deepEqual(listeners(), [0, 0])
+  document.hidden = false
+  document.emit('visibilitychange')
+  await settle()
+  assert.deepEqual(listeners(), [1, 1])
+  showSuggestion('再看一下', editor)
+  document.emit('keydown', { key: 'Escape' })
+  assert.deepEqual(listeners(), [1, 1])
+  hideSuggestion()
+  assert.deepEqual(listeners(), [0, 0])
+})
+
+test('sibling scrolling and unrelated DOM updates do not trigger document searches or layout', async t => {
+  setup()
+  const sidebar = new Element()
+  document.body.append(sidebar)
+  t.after(() => sidebar.remove())
+  showSuggestion('对照一下', editor)
+  openTrace()
+  await settle()
+  const watcher = [...observers].find(observer => observer instanceof MutationObserver)
+  const query = t.mock.method(document, 'querySelector')
+  resetCounts()
+  for (let n = 0; n < 100; n++) {
+    window.emit('scroll', { target: sidebar })
+    watcher.fn([{ type: 'childList', target: sidebar, addedNodes: [{ nodeType: 3 }] }])
+  }
+  assert.equal(frames.size, 0)
+  assert.equal(counts.rect, 0)
+  assert.equal(query.mock.callCount(), 0)
+  window.emit('scroll', { target: document.body })
+  assert.equal(frames.size, 1)
+  flushFrame()
+  assert.ok(counts.rect > 0)
+  assert.equal(query.mock.calls.filter(c => c.arguments[0].includes('dialog')).length, 0)
+  const wrapper = new Element()
+  wrapper.append(new Element('dialog'))
+  document.body.append(wrapper)
+  t.after(() => wrapper.remove())
+  watcher.fn([{ type: 'childList', target: document.body, addedNodes: [wrapper] }])
+  assert.equal(document.querySelector('.dsh-np-suggest'), null)
+})
+
+test('a newly assigned dialog role and dialogs mounted in the background both retire suggestions', t => {
+  setup()
+  const modal = new Element()
+  document.body.append(modal)
+  t.after(() => modal.remove())
+  assert.ok(showSuggestion('检查一下', editor))
+  modal.setAttribute('role', 'alertdialog')
+  const watcher = [...observers].find(observer => observer instanceof MutationObserver)
+  watcher.fn([{ type: 'attributes', attributeName: 'role', target: modal }])
+  assert.equal(document.querySelector('.dsh-np-suggest'), null)
+  modal.setAttribute('role', 'region')
+  assert.ok(showSuggestion('继续', editor))
+  document.hidden = true
+  document.emit('visibilitychange')
+  modal.setAttribute('role', 'dialog')
+  document.hidden = false
+  document.emit('visibilitychange')
+  assert.equal(document.querySelector('.dsh-np-suggest'), null)
+  assert.equal(window.listeners.get('scroll')?.size, 0)
 })

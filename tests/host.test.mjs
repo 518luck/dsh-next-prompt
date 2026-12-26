@@ -16,7 +16,7 @@ const disk = { mkdir: 0, stat: 0, append: 0, rename: 0, records: [], contexts: n
 globalThis[FS] = {
   async mkdir() { disk.mkdir++ },
   async stat(path) { disk.stat++; return { size: Buffer.byteLength(disk.contexts.get(path) ?? '') } },
-  async writeFile(path, value) { disk.contexts.set(path, value) },
+  async writeFile(path, value) { disk.contexts.set(path, Buffer.from(value).toString('utf8')) },
   async readdir() { return [...disk.contexts.keys()].map(path => ({ name: basename(path), isFile: () => true })) },
   async unlink(path) { disk.contexts.delete(path) },
   async rename() { disk.rename++ },
@@ -448,12 +448,52 @@ test('transport failures and intentional silence never trigger plugin retries', 
   }
 })
 
-test('caller cancellation reaches the model and closes an uncooperative iterator', async () => {
+test('one abort listener covers 1000 model chunks and the final usage frame', async t => {
+  let registrations
+  const env = environment(({ signal }) => {
+    const add = t.mock.method(signal, 'addEventListener')
+    const remove = t.mock.method(signal, 'removeEventListener')
+    registrations = () => [add.mock.callCount(), remove.mock.callCount()]
+    return (async function* () {
+      for (let i = 0; i < 998; i++) yield { type: 'reasoning-delta', text: '思' }
+      yield { type: 'text-delta', text: answer() }
+      yield { type: 'usage', usage: { inputTokens: 25, outputTokens: 1000 } }
+    })()
+  })
+  const result = await env.service.predict(automatic())
+  assert.equal(result.text, '提交一下')
+  assert.equal(result.usage.outputTokens, 1000)
+  assert.equal(result.usage.inputTokens, 25)
+  assert.equal(env.service.status().reasoning, '思'.repeat(998))
+  assert.deepEqual(registrations(), [1, 1])
+})
+
+test('a synchronous stream read failure is reported once and closes the iterator', async () => {
+  let returned = 0
+  const env = environment(() => ({
+    [Symbol.asyncIterator]() { return this },
+    next() { throw new Error('failed synchronously') },
+    async return() { returned++; return { done: true } },
+  }))
+  const result = await env.service.predict(automatic())
+  assert.equal(result.text, '')
+  assert.match(env.service.status().error, /failed synchronously/)
+  assert.equal(result.usage.predictionCalls, 1)
+  assert.equal(returned, 1)
+})
+
+test('caller cancellation reaches the model and closes an uncooperative iterator', { timeout: 2500 }, async () => {
   let receivedSignal
   let returned = 0
+  let reads = 0
+  const late = Promise.withResolvers()
   const env = environment((options) => {
     receivedSignal = options.signal
-    return { [Symbol.asyncIterator]() { return this }, next: () => new Promise(() => {}), return: async () => { returned++; return { done: true } } }
+    return {
+      [Symbol.asyncIterator]() { return this },
+      next() { return ++reads === 1 ? late.promise : Promise.resolve({ done: true }) },
+      async return() { returned++; return { done: true } },
+    }
   })
   const controller = new AbortController()
   const pending = env.service.predict(request(), controller.signal)
@@ -464,6 +504,33 @@ test('caller cancellation reaches the model and closes an uncooperative iterator
   assert.equal(receivedSignal.aborted, true)
   assert.equal(returned, 1)
   assert.equal(env.count.stream, 1)
+  const completed = structuredClone(env.service.status())
+  assert.equal(completed.usage.predictionCalls, 1)
+  assert.equal(completed.usage.outputTokens, 0)
+  late.resolve({ done: false, value: { type: 'reasoning-delta', text: '迟到的推理' } })
+  await flush()
+  assert.deepEqual(env.service.status(), completed)
+  assert.equal(reads, 1)
+  assert.equal(returned, 1)
+})
+
+test('cancellation before a resolved frame is consumed prevents late usage accounting', async () => {
+  const controller = new AbortController()
+  const frame = Promise.withResolvers()
+  let reads = 0
+  const env = environment(() => ({
+    [Symbol.asyncIterator]() { return this },
+    next() { return ++reads === 1 ? frame.promise : Promise.resolve({ done: true }) },
+  }))
+  const pending = env.service.predict(automatic(), controller.signal)
+  await flush()
+  assert.equal(reads, 1)
+  frame.resolve({ done: false, value: { type: 'usage', usage: { inputTokens: 1, outputTokens: 999 } } })
+  queueMicrotask(() => controller.abort())
+  const result = await pending
+  assert.equal(result.usage.outputTokens, 0)
+  assert.equal(result.usage.predictionCalls, 1)
+  assert.equal(reads, 1)
 })
 
 test('parallel sessions keep separate ownership and an old completion cannot replace new status', async () => {
@@ -982,6 +1049,42 @@ test('automatic host cache deduplicates session switches and pagination using of
   assert.equal(env.count.stream, 2)
 })
 
+test('stable reply cache hits project only the last visible message; edits and refreshes use complete history', async () => {
+  const inputs = []
+  const env = environment(async function* (options) {
+    inputs.push(options.messages[0].content[0].text)
+    yield { type: 'text-delta', text: answer() }
+  })
+  let reads = 0
+  const older = Array.from({ length: 1000 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    get content() { reads++; return [{ type: 'text', text: '历史 ' + i }] },
+  }))
+  const last = { type: 'text', text: '最新回复' }
+  const messages = [...older,
+    { role: 'assistant', content: [last] },
+    { role: 'user', source: { kind: 'environment' }, content: [{ type: 'text', text: '环境' }] },
+    { role: 'assistant', content: [{ type: 'tool', text: '工具' }] },
+  ]
+  env.session.deriveMessages = () => messages
+  const job = { ...automatic(), replyId: 'stable' }
+  await env.service.predict(job)
+  assert.equal(reads, older.length)
+  assert.ok((await env.service.predict(job)).usage.cached)
+  assert.equal(reads, older.length, 'no projection of older messages on a cache hit')
+  last.text = '修订回复'
+  await env.service.predict(job)
+  await env.service.predict({ ...job, mode: 'manual' })
+  assert.equal(inputs.length, 3)
+  for (const input of inputs.slice(1)) {
+    assert.match(input, /HUMAN: 历史 0[\s\S]*AI: 历史 999\n\nAI: 修订回复/)
+    assert.doesNotMatch(input, /环境|工具/)
+  }
+  messages.push({ role: 'user', content: [{ type: 'text', text: '新要求' }] })
+  assert.equal((await env.service.predict(job)).text, '')
+  assert.equal(inputs.length, 3)
+})
+
 test('the latest prediction belongs to the reply, both triggers use the same system prompt', async () => {
   const systems = []
   const env = environment(async function* (options) {
@@ -1148,4 +1251,136 @@ test('provider enumeration is parallel and the panel resolves capabilities only 
   assert.equal(env.count.resolve, 0)
   assert.deepEqual((await env.service.routeInfo('last', 'one')).efforts, ['off'])
   assert.equal(env.count.resolve, 1)
+})
+
+// Hold one stream open so another window can join, cancel or replace it.
+function sharedPrediction(t) {
+  const ready = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const env = environment(async function* ({ signal }, index) {
+    if (index === 1) {
+      ready.resolve(signal)
+      await finish.promise
+    }
+    yield { type: 'text-delta', text: stringify({
+      previous: { shape: 'question', intent: 'verify' },
+      next: { text: '建议' + index },
+    }) }
+  })
+  t.after(async () => {
+    finish.resolve()
+    await env.dispose()
+    await env.service.clearStorage('contexts')
+  })
+  return { ...env, ready: ready.promise, finish: finish.resolve }
+}
+
+test('auto requests share a live reply without aborting the stream or counting usage twice', { timeout: 2500 }, async t => {
+  for (const firstMode of ['auto', 'manual']) {
+    const { service, ready, finish, count } = sharedPrediction(t)
+    const job = { ...automatic(), replyId: '12' }
+    const first = service.predict({ ...job, mode: firstMode, captureId: 'original' })
+    const model = await ready
+    const same = service.predict({ ...job, captureId: 'joined' })
+    const privateWindow = service.predict(job)
+    assert.equal(model.aborted, false)
+    finish()
+    const [owner, other, unrecorded] = await Promise.all([first, same, privateWindow])
+    assert.equal(owner.text, '建议1')
+    assert.equal(owner.usage.predictionCalls, 1)
+    assert.equal(owner.sourceRecordId, undefined)
+    assert.equal(other.sourceRecordId, 'original')
+    assert.equal(unrecorded.sourceRecordId, undefined)
+    for (const hit of [other, unrecorded, await service.predict(job)]) {
+      assert.equal(hit.text, owner.text)
+      assert.equal(hit.usage.cached, true, 'other windows must not learn the same previous labels twice')
+      assert.equal(hit.usage.predictionCalls, 0)
+      assert.equal(hit.usage.inputTokens, 0)
+    }
+    assert.equal(count.stream, 1)
+    assert.equal((await service.storageUsage()).contextCount, 1)
+    await service.clearStorage('contexts')
+  }
+})
+
+test('the original context ID survives a cached display only with opt-in and until clearing', { timeout: 2500 }, async t => {
+  const env = environment(async function* () { yield { type: 'text-delta', text: answer() } })
+  t.after(() => env.service.clearStorage('contexts'))
+  const opt = id => env.service.predict({ ...automatic(), captureId: id })
+  await opt('original')
+  const replay = await opt('new-display')
+  assert.equal(replay.sourceRecordId, 'original')
+  assert.equal((await env.service.predict(automatic())).sourceRecordId, undefined)
+  assert.equal((await opt('invalid id')).sourceRecordId, undefined)
+  assert.equal((await env.service.storageUsage()).contextCount, 1)
+  await env.service.clearStorage('contexts')
+  assert.equal((await opt('after-clear')).sourceRecordId, undefined)
+  assert.equal(env.count.stream, 1)
+})
+
+test('leaving shared work releases only that window and never transfers consent', { timeout: 2500 }, async t => {
+  for (const leave of [0, 1]) {
+    const { service, ready, finish, count } = sharedPrediction(t)
+    const windows = [new AbortController(), new AbortController()]
+    const job = i => i === leave ? { ...automatic(), captureId: 'leaving' } : automatic()
+    const first = service.predict(job(0), windows[0].signal)
+    const signal = await ready
+    const requests = [first, service.predict(job(1), windows[1].signal)]
+    windows[leave].abort()
+    assert.equal((await requests[leave]).text, '')
+    assert.equal(signal.aborted, false)
+    finish()
+    const owner = await requests[1 - leave]
+    assert.equal(owner.text, '建议1')
+    assert.equal(owner.usage.predictionCalls, 1)
+    assert.ok(!owner.usage.cached)
+    assert.equal(count.stream, 1)
+    assert.equal((await service.storageUsage()).contextCount, 0)
+  }
+})
+
+test('a watcher can leave shared work and the last interested caller cancels the model', { timeout: 2500 }, async t => {
+  const { service, ready, finish } = sharedPrediction(t)
+  const watcher = service.watch(automatic())[Symbol.asyncIterator]()
+  const signal = await ready
+  const caller = new AbortController()
+  const other = service.predict(automatic(), caller.signal)
+  await watcher.return()
+  assert.equal(signal.aborted, false)
+  caller.abort()
+  assert.equal((await other).text, '')
+  assert.equal(signal.aborted, true)
+  finish()
+})
+
+test('a manual refresh or a different reply replaces a shared prediction', { timeout: 2500 }, async t => {
+  for (const replacement of [{ mode: 'manual' }, { replyId: 'new' }]) {
+    const { service, ready, finish, count } = sharedPrediction(t)
+    const input = { ...automatic(), replyId: 'old' }
+    const one = service.predict(input)
+    const signal = await ready
+    const two = service.predict(input)
+    const latest = await service.predict({ ...input, ...replacement })
+    assert.equal(signal.aborted, true)
+    finish()
+    assert.equal((await one).text, '')
+    assert.equal((await two).text, '')
+    assert.equal(latest.text, '建议2')
+    assert.equal(count.stream, 2)
+  }
+})
+
+test('desktop history negotiation does not interrupt an identical prediction in progress', { timeout: 2500 }, async t => {
+  const { service, session, ready, finish, count } = sharedPrediction(t)
+  session.deriveMessages = () => undefined
+  const fallback = { ...request(), mode: 'auto', turns: [...request().turns, { role: 'assistant', text: '修好了' }] }
+  const one = service.predict(fallback)
+  const model = await ready
+  assert.equal((await service.predict(automatic())).needsContext, true)
+  const two = service.predict(fallback)
+  assert.equal(model.aborted, false)
+  finish()
+  assert.equal((await one).text, '建议1')
+  assert.equal((await two).text, '建议1')
+  assert.equal(count.stream, 1)
 })

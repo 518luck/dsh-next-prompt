@@ -22,6 +22,7 @@
  */
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { symbols, type Context } from '@deepseek-ai/cordis'
+import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -89,6 +90,8 @@ export interface PredictRequest {
 
 /** One prediction result. */
 export interface PredictResult {
+  /** Anonymous record backing a reused suggestion, only for opted-in callers. */
+  readonly sourceRecordId?: string
   readonly needsContext?: boolean
   readonly previous?: PreviousLabels
   readonly usage?: PredictionUsage
@@ -298,9 +301,16 @@ const NO_USAGE: PredictionUsage = {
   summaryCalls: 0, predictionCalls: 0, estimated: false, elapsedMs: 0,
 }
 
+/** Clearing the local files invalidates links without discarding suggestions. */
+interface SourceRecord {
+  readonly id: string
+  readonly generation: number
+}
+
 /** One small slot per session. Keep the reply fingerprint and the result,
  * without holding on to conversation history, model reasoning or full traces. */
 interface TurnPrediction {
+  source?: SourceRecord
   readonly key: string
   result: PredictResult
   details: Partial<PredictStatus>
@@ -310,6 +320,71 @@ function replyFingerprint(turns: readonly HistoryEntry[], replyId?: string): str
   return createHash('sha256').update(replyKey(turns, replyId)).digest('hex')
 }
 
+/** Resolve the same reply identity for in-flight and completed predictions.
+ * The host sees messages virtualised out of the desktop. An absent projection
+ * requests a second RPC, whereas a known empty history stays empty. */
+function predictionContext(session: HostSession | undefined, request: PredictRequest, cached?: TurnPrediction) {
+  const derived = ((): readonly HostMessage[] | undefined => {
+    try {
+      const messages = session?.deriveMessages?.()
+      return Array.isArray(messages) ? messages : undefined
+    } catch {
+      return undefined
+    }
+  })()
+  if (derived === undefined && request.deriveOnly) return undefined
+  const toHistoryEntry = (message: HostMessage): HistoryEntry | null => {
+    const role = message.role
+    if (role !== 'user' && role !== 'assistant') return null
+    // Harness also uses the user role for injected notices and environment
+    // snapshots. Only genuine user input can represent the person's intent.
+    const source = message.source?.kind
+    if (role === 'user' && source !== undefined && source !== 'user' && source !== 'compact-checkpoint') return null
+    const text = predictionText(message.content ?? [])
+    if (text === '') return null
+    return { role, text, ...(source === 'compact-checkpoint' ? { checkpoint: true } : {}) }
+  }
+
+  const history: HistoryEntry[] = []
+  let key: string | undefined
+  if (derived !== undefined) {
+    // With a stable id only the last visible reply contributes to replyKey.
+    // Check that exact projection first, skipping notices and tool output.
+    for (let index = derived.length - 1; index >= 0; index--) {
+      const message = derived[index]
+      if (!message) continue
+      const entry = toHistoryEntry(message)
+      if (!entry) continue
+      history.push(entry)
+      if (history.length === 1 && cached && request.replyId && entry.role === 'assistant') {
+        key = replyFingerprint(history, request.replyId)
+        if (key === cached.key) return { key, cached }
+      }
+    }
+    history.reverse()
+  } else {
+    if (Array.isArray(request.turns)) {
+      for (const turn of request.turns) {
+        if ((turn?.role !== 'user' && turn?.role !== 'assistant') || typeof turn.text !== 'string') continue
+        const text = turn.text.trim()
+        if (text) history.push({ role: turn.role, text })
+      }
+    }
+    if (!history.length && typeof request.context === 'string') {
+      const text = request.context.trim()
+      if (text) history.push({ role: 'user', text })
+    }
+  }
+  if (request.mode && request.sessionId && history.at(-1)?.role === 'assistant') {
+    key ??= replyFingerprint(history, request.replyId)
+    if (cached?.key === key) return { key, cached }
+  }
+  return { history, key, useDerived: derived !== undefined }
+}
+
+type PredictionContext = NonNullable<ReturnType<typeof predictionContext>>
+type Recipient = (result: PredictResult, shared: boolean) => void
+
 /** Every request owns its mutable status; old completions cannot replace a newer run. */
 class PredictionRun {
   readonly controller = new AbortController()
@@ -317,8 +392,12 @@ class PredictionRun {
   readonly updates: LatestValue<PredictStatus>
   private current: PredictStatus
   private finished = false
+  private readonly recipients = new Map<Recipient, string | undefined>()
+  source: SourceRecord | undefined
+  readonly key: string | undefined
   private readonly publish: (value: PredictStatus) => void
-  constructor(request: PredictRequest, publish: (value: PredictStatus) => void) {
+  constructor(request: PredictRequest, key: string | undefined, publish: (value: PredictStatus) => void) {
+    this.key = key
     this.publish = publish
     this.current = { active: true, startedAt: Date.now(), events: [],
       ...(request.mode === undefined ? {} : { mode: request.mode }),
@@ -360,12 +439,56 @@ class PredictionRun {
     this.status = { ...this.current, error: message }
     this.trace(`prediction failed: ${message}`)
   }
-  complete(): void {
+  /** Each window owns its wait. Only the last departure cancels the model. */
+  join(request: PredictRequest, signal?: AbortSignal) {
+    const id = metricId(request.captureId)
+    const mode = request.mode
+    let cancel!: () => void
+    const pending = new Promise<PredictResult>(resolve => {
+      const receive: Recipient = (result, shared) => {
+        signal?.removeEventListener('abort', cancel)
+        const usage = shared ? { ...NO_USAGE, cached: true } : this.status.usage
+        const source = this.source
+        resolve({
+          ...result,
+          ...(usage && mode && !result.needsContext && { usage }),
+          ...(id && source && source.generation === captureGeneration && source.id !== id
+            && { sourceRecordId: source.id }),
+        })
+      }
+      cancel = () => {
+        if (!this.recipients.has(receive)) return
+        if (this.recipients.size === 1) this.controller.abort()
+        else {
+          this.recipients.delete(receive)
+          signal?.removeEventListener('abort', cancel)
+          resolve({ text: '' })
+        }
+      }
+      this.recipients.set(receive, id)
+      signal?.addEventListener('abort', cancel, { once: true })
+    })
+    return { pending, state: this, cancel }
+  }
+
+  /** Never record on behalf of a window that already left. */
+  get captureId(): string | undefined {
+    return this.recipients.values().next().value
+  }
+
+  complete(result: PredictResult = { text: '' }): void {
     if (this.finished) return
     const elapsedMs = Date.now() - (this.current.startedAt ?? Date.now())
     this.status = { ...this.current, active: false, usage: { ...(this.current.usage ?? NO_USAGE), elapsedMs } }
     this.finished = true
     this.updates.close()
+    // Only the first remaining window accounts for the call and learns labels.
+    let shared = false
+    for (const receive of this.recipients.keys()) {
+      receive(result, shared)
+      shared = true
+    }
+    this.recipients.clear()
   }
 }
 
@@ -412,12 +535,19 @@ export class NextPromptService extends TypertRemoteService {
     return slot.key === replyFingerprint(request.turns, request.replyId) ? slot.result.text : ''
   }
 
-  private start(request: PredictRequest, signal?: AbortSignal): { pending: Promise<PredictResult>; state: PredictionRun } {
+  private start(request: PredictRequest, signal?: AbortSignal) {
     const ctx = (this as unknown as { ctx: HostServices }).ctx
     const callerSignal = signal ?? ctx.invocation?.signal
     const scope = request.sessionId || '(default)'
-    this.runs.get(scope)?.controller.abort()
-    const state = new PredictionRun(request, (value) => {
+    const cancelled = this.disposed || callerSignal?.aborted
+    const session = cancelled ? undefined : getSession(ctx, request.sessionId)
+    const cached = request.mode === 'auto' && request.sessionId ? this.predictions.get(scope) : undefined
+    const context = cancelled ? undefined : predictionContext(session, request, cached)
+    const previous = this.runs.get(scope)
+    if (request.mode === 'auto' && context?.key && previous?.key === context.key && !previous.controller.signal.aborted) {
+      return previous.join(request, callerSignal)
+    }
+    const state = new PredictionRun(request, context?.key, (value) => {
       if (this.displayedRun !== state) return
       if (!value.active) {
         this.lastStatus = value
@@ -425,12 +555,17 @@ export class NextPromptService extends TypertRemoteService {
       }
       this.statuses.publish(value)
     })
+    const client = state.join(request, callerSignal)
+    if (!context) {
+      // A compact request waiting for desktop turns owns no model work yet.
+      if (!cancelled) state.trace('official history unavailable; requesting desktop turns')
+      state.complete(cancelled ? { text: '' } : { text: '', needsContext: true })
+      return client
+    }
+    previous?.controller.abort()
     this.runs.set(scope, state)
     this.displayedRun = state
     this.statuses.publish(state.status)
-    const cancel = (): void => { state.controller.abort() }
-    if (this.disposed || callerSignal?.aborted) cancel()
-    else callerSignal?.addEventListener('abort', cancel, { once: true })
     let deadlineAt = Date.now() + REQUEST_IDLE_DEADLINE_MS
     const checkDeadline = (): void => {
       const remaining = deadlineAt - Date.now()
@@ -439,20 +574,16 @@ export class NextPromptService extends TypertRemoteService {
     }
     let timeout = setTimeout(checkDeadline, REQUEST_IDLE_DEADLINE_MS)
     state.renewDeadline = (): void => { deadlineAt = Date.now() + REQUEST_IDLE_DEADLINE_MS }
-    const pending = this.run(ctx, request, state).catch((error: unknown): PredictResult => {
+    void this.run(ctx, request, state, session, context).catch((error: unknown): PredictResult => {
       state.fail(error)
       return { text: '' }
-    }).finally(() => {
+    }).then(result => {
       clearTimeout(timeout)
       state.renewDeadline = () => {}
-      callerSignal?.removeEventListener('abort', cancel)
       if (this.runs.get(scope) === state) this.runs.delete(scope)
-      state.complete()
-    }).then((result) => {
-      const usage = state.status.usage
-      return request.mode !== undefined && !result.needsContext && usage !== undefined ? { ...result, usage } : result
+      state.complete(result)
     })
-    return { pending, state }
+    return client
   }
 
   /**
@@ -575,14 +706,14 @@ export class NextPromptService extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   watch(request: PredictRequest, signal?: AbortSignal): AsyncIterable<PredictStatus> {
-    const { state, pending } = this.start(request, signal)
-    void pending
-    const frames = state.updates.subscribe(signal)
+    const { state, cancel } = this.start(request, signal)
+    const ctx = (this as unknown as { ctx: HostServices }).ctx
+    const frames = state.updates.subscribe(signal ?? ctx.invocation?.signal)
     return {
       [Symbol.asyncIterator](): AsyncIterator<PredictStatus> {
         return {
           next: () => frames.next(),
-          return: async () => { state.controller.abort(); return await frames.return?.() ?? { done: true, value: undefined } },
+          return: async () => { cancel(); return await frames.return?.() ?? { done: true, value: undefined } },
         }
       },
     }
@@ -654,25 +785,18 @@ export class NextPromptService extends TypertRemoteService {
    * @param request - the composer's request.
    * @returns the prediction result.
    */
-  private async run(ctx: HostServices, request: PredictRequest, state: PredictionRun): Promise<PredictResult> {
+  private async run(ctx: HostServices, request: PredictRequest, state: PredictionRun,
+    session: HostSession | undefined, context: PredictionContext): Promise<PredictResult> {
     const signal = state.controller.signal
     const generation = captureGeneration
     if (signal.aborted) return { text: '' }
     const trace = (text: string): void => { state.trace(text) }
-    const turns = Array.isArray(request?.turns)
-      ? request.turns.filter((turn) =>
-        (turn?.role === 'user' || turn?.role === 'assistant')
-        && typeof turn?.text === 'string'
-        && turn.text.trim() !== '')
-      : []
-    const flat = typeof request?.context === 'string' ? request.context : ''
     const llm = ctx.get?.('llm') as HostLlm | undefined
     if (llm === undefined || typeof llm.stream !== 'function') {
       trace('llm service unavailable')
       return { text: '' }
     }
 
-    const session = getSession(ctx, request.sessionId)
     const route = resolveRoute(ctx, session, request.provider, request.model)
     const { provider, model } = route
     if (provider === '' || model === '') {
@@ -681,60 +805,13 @@ export class NextPromptService extends TypertRemoteService {
     }
     state.status = { ...state.status, ...route }
 
-    /**
-     * The official derived history, when the host can provide it.
-     *
-     * `Session.deriveMessages()` is the projection the agent loop itself feeds
-     * the model. Its value here is coverage rather than fidelity: it is the
-     * only source that still contains turns the desktop UI has virtualised out of
-     * the node list.
-     */
-    const derived = ((): readonly HostMessage[] | undefined => {
-      try {
-        const messages = session?.deriveMessages?.()
-        return Array.isArray(messages) ? messages : undefined
-      } catch {
-        return undefined
-      }
-    })()
-    if (derived === undefined && request.deriveOnly === true) {
-      trace('official history unavailable; requesting desktop turns')
-      return { text: '', needsContext: true }
+    if (context.cached) {
+      state.status = { ...state.status, ...context.cached.details, usage: { ...NO_USAGE, cached: true } }
+      trace('restored prediction for this reply; no model calls')
+      state.source = context.cached.source
+      return context.cached.result
     }
-
-    /**
-     * Flatten one derived message to its text.
-     *
-     * Text plus explicit unread-image markers: no attachment content is
-     * inferred. Tool traffic is excluded. Unlike a role replay, no `source`
-     * metadata is required — the message is quoted, not impersonated.
-     * @param message - one message from deriveMessages().
-     * @returns the entry, or null when it carries no text.
-     */
-    const toHistoryEntry = (message: HostMessage): HistoryEntry | null => {
-      const role = message.role
-      if (role !== 'user' && role !== 'assistant') return null
-      // Harness also uses the user role for injected notices and environment
-      // snapshots. Only genuine user input can represent the person's intent.
-      const source = message.source?.kind
-      if (role === 'user' && source !== undefined && source !== 'user' && source !== 'compact-checkpoint') return null
-      const text = predictionText(message.content ?? [])
-      if (text === '') return null
-      return { role, text, ...(source === 'compact-checkpoint' ? { checkpoint: true } : {}) }
-    }
-
-    const fromDerived = derived?.map(toHistoryEntry).filter((entry): entry is HistoryEntry => entry !== null)
-    // Derived history wins because it is complete; the desktop UI's turns cover
-    // the case where the session is not reachable from here, and the flat text
-    // is the last resort. All three become the same quoted transcript, so none
-    // of them needs route metadata.
-    const history: HistoryEntry[] = fromDerived !== undefined
-      ? fromDerived
-      : turns.length > 0
-        ? turns.map((turn) => ({ role: turn.role, text: turn.text.trim() }))
-        : flat.trim() === ''
-          ? []
-          : [{ role: 'user', text: flat.trim() }]
+    const { history, useDerived } = context
     if (history.length === 0) {
       trace('no conversation to predict from')
       return { text: '' }
@@ -743,16 +820,10 @@ export class NextPromptService extends TypertRemoteService {
     // if the new prediction is silent. Older callers don't supply a trigger.
     let slot: TurnPrediction | undefined
     if (request.mode && request.sessionId) {
-      if (history.at(-1)?.role !== 'assistant') {
+      const key = context.key
+      if (!key) {
         trace('waiting for an assistant reply')
         return { text: '' }
-      }
-      const key = replyFingerprint(history, request.replyId)
-      const previous = this.predictions.get(request.sessionId)
-      if (request.mode === 'auto' && previous?.key === key) {
-        state.status = { ...state.status, ...previous.details, usage: { ...NO_USAGE, cached: true } }
-        trace('restored prediction for this reply; no model calls')
-        return previous.result
       }
       // Record the attempt before starting work. Returning to a cancelled or
       // failed turn should not silently issue another paid request.
@@ -764,10 +835,10 @@ export class NextPromptService extends TypertRemoteService {
         const { active, startedAt, events, usage, thinking, reasoning, sessionProvider, sessionModel, ...details } = state.status
         slot.details = details
         slot.result = result
+        if (state.source) slot.source = state.source
       }
       return result
     }
-    const useDerived = fromDerived !== undefined
     let modelInfo: HostModelInfo | undefined
     try { modelInfo = await abortable(resolveCapabilities(llm, provider, model), signal) }
     catch (error) { if (signal.aborted) throw error }
@@ -806,11 +877,14 @@ export class NextPromptService extends TypertRemoteService {
       const deadline = streamDeadline((error) => { abort.abort(error) })
       trace('stream deadlines: first content 60s, idle 30s, maximum 180s; text and thinking both count as progress')
       let iterator: AsyncIterator<HostChunk> | undefined
+      // There is only one pending read. A stalled provider must not keep a
+      // suspended consumer loop (and its transcript) alive after cancellation.
+      let rejectRead: ((reason: unknown) => void) | undefined
+      const abortRead = (): void => { rejectRead?.(abort.signal.reason) }
       const checkpoint = call.kind === 'summary'
       let usage: HostTokenUsage | undefined
       let inputTokens: number | undefined
       let outputBytes = 0
-      const encoder = new TextEncoder()
       try {
         if (abort.signal.aborted) throw new Error('prediction cancelled')
         const input: ModelInput = {
@@ -819,7 +893,9 @@ export class NextPromptService extends TypertRemoteService {
           maxTokens: call.maxTokens, temperature,
           ...(effort === undefined ? {} : { reasoningEffort: effort }),
         }
-        iterator = llm.stream({ ...input, signal: abort.signal })[Symbol.asyncIterator]()
+        const reader = llm.stream({ ...input, signal: abort.signal })[Symbol.asyncIterator]()
+        iterator = reader
+        abort.signal.addEventListener('abort', abortRead, { once: true })
         let out = ''
         let reasoning = ''
         let reasoningPushedAt = 0
@@ -828,11 +904,17 @@ export class NextPromptService extends TypertRemoteService {
         let failure: string | undefined
         let failureCode: string | undefined
         while (true) {
-          const item = await abortable(Promise.resolve(iterator.next()), abort.signal)
+          abort.signal.throwIfAborted()
+          const item = await new Promise<IteratorResult<HostChunk>>((resolve, reject) => {
+            rejectRead = reject
+            Promise.resolve(reader.next()).then(resolve, reject)
+          })
+          rejectRead = undefined
+          abort.signal.throwIfAborted()
           if (item.done) break
           const chunk = item.value
           if ((chunk?.type === 'text-delta' || chunk?.type === 'reasoning-delta') && typeof chunk.text === 'string' && chunk.text !== '') {
-            outputBytes += encoder.encode(chunk.text).length
+            outputBytes += Buffer.byteLength(chunk.text)
             deadline.progress()
             state.renewDeadline()
           }
@@ -869,6 +951,8 @@ export class NextPromptService extends TypertRemoteService {
           ...(failure === undefined ? {} : { failure }),
           ...(failureCode === undefined ? {} : { failureCode }) }
       } finally {
+        rejectRead = undefined
+        abort.signal.removeEventListener('abort', abortRead)
         deadline.dispose()
         signal.removeEventListener('abort', cancel)
         abort.abort()
@@ -937,9 +1021,10 @@ export class NextPromptService extends TypertRemoteService {
         const started = Date.now()
         trace(`attempt ${attempt + 1} budget=1024${correction === undefined ? '' : ' with correction'}`)
         if (prepared && correction !== undefined) {
-          const inputTokens = measure(system, buildMessage(prepared.entries, correction))
+          const message = buildMessage(prepared.entries, correction)
+          const inputTokens = measure(system, message)
           if (contextWindow === undefined || contextWindow <= 0 || inputTokens + outputTokens <= contextWindow) {
-            prepared = { ...prepared, inputTokens }
+            prepared = { ...prepared, message, inputTokens }
             trace('correction fits the prepared context; reusing it')
           } else prepared = undefined
         }
@@ -948,7 +1033,7 @@ export class NextPromptService extends TypertRemoteService {
         state.status = { ...state.status, inputTokens: prepared.inputTokens }
         trace(`context ready: ${prepared.compacted ? 'checkpoint + recent history' : 'full history'}; estimated ${prepared.inputTokens} input + ${outputTokens} reserved output tokens`)
         const call = await collect(declared, {
-          system, message: buildMessage(transcript, correction), maxTokens: outputTokens,
+          system, message: prepared.message, maxTokens: outputTokens,
           kind: correction === undefined ? 'prediction' : 'correction', estimatedInput: prepared.inputTokens,
         })
         if (signal.aborted) return { text: '' }
@@ -978,9 +1063,11 @@ export class NextPromptService extends TypertRemoteService {
           state.status = { ...state.status, ...labels, ...(text && { output: text }) }
           // Capture the exact successful call, including any checkpoint or format correction.
           // Never send it back to the browser, cache it with the result or log intermediate calls.
-          const attemptId = metricId(request.captureId)
+          // A second window cannot opt a previously private request into logging.
+          const attemptId = metricId(request.captureId) && state.captureId
           if (attemptId && generation === captureGeneration) {
             records.save({ ts: Date.now(), attemptId, request: call.input, candidate: text })
+            state.source = { id: attemptId, generation }
           }
           return remember({ text, ...labels })
         }

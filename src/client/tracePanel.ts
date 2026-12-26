@@ -16,6 +16,7 @@ import { DEFAULT_SETTINGS } from '../config.ts'
 import { getActiveBridge, type ModelChoice, type PredictBridge, type PredictStatus, type RouteInfo } from './predict.ts'
 import { subscribeLearning, subscribePrefs } from './prefs.ts'
 import { frameTask } from './frameTask.ts'
+import { sameEvents } from './traceRows.ts'
 
 /** Which tab is showing. */
 export type PanelTab = 'prediction' | 'trace'
@@ -67,16 +68,26 @@ let panel: HTMLDivElement | null = null
 /** Repaint callback registered by the overlay (keeps DOM concerns there). */
 let render: ((host: HTMLDivElement) => void) | null = null
 const settingsViews = new Set<() => void>()
+let settingsDirty = false
 let panelDisposers: Array<() => void> = []
 const panelFrame = frameTask(() => {
   if (document.hidden) return
   if (panel !== null && render !== null) render(panel)
-  for (const update of settingsViews) update()
+  if (settingsDirty) {
+    settingsDirty = false
+    for (const update of settingsViews) update()
+  }
 })
 
 /** Merge all status/settings changes into one paint of the visible panel. */
 export function refreshPanel(): void {
-  if ((panel !== null || settingsViews.size) && !document.hidden) panelFrame.schedule()
+  if ((panel !== null || settingsDirty) && !document.hidden) panelFrame.schedule()
+}
+
+/** Composer edits and trace frames don't change the settings controls. */
+function refreshControls(): void {
+  settingsDirty = settingsViews.size > 0
+  refreshPanel()
 }
 
 /** Visibility changes suspend queued DOM work without discarding state. */
@@ -169,6 +180,7 @@ export function watchSettings(update: () => void): () => void {
   update()
   return () => {
     settingsViews.delete(update)
+    if (!settingsViews.size) settingsDirty = false
     releaseControls()
   }
 }
@@ -176,11 +188,11 @@ export function watchSettings(update: () => void): () => void {
 function watchControls(): void {
   if (panelDisposers.length) return
   let previous = getRouteChoice()
-  panelDisposers = [subscribePrefs(refreshPanel), subscribeLearning(refreshPanel), subscribeRouteChoice(() => {
+  panelDisposers = [subscribePrefs(refreshControls), subscribeLearning(refreshControls), subscribeRouteChoice(() => {
     const route = getRouteChoice()
     if (route.provider !== previous.provider || route.model !== previous.model) void resolveRoute()
     previous = route
-    refreshPanel()
+    refreshControls()
   })]
 }
 
@@ -211,25 +223,37 @@ export function setPanelRenderer(fn: (host: HTMLDivElement) => void): void {
   render = fn
 }
 
-/** Compare wire snapshots without serializing the growing text/log payload. */
-function sameStatus(left: PredictStatus | null, right: PredictStatus | null): boolean {
-  if (left === right) return true
-  if (left === null || right === null) return false
-  const a = left as unknown as Record<string, unknown>
-  const b = right as unknown as Record<string, unknown>
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)])
-  for (const key of keys) {
-    if (key === 'events' || key === 'efforts') continue
-    if (key === 'usage' && left.usage && right.usage) {
-      const fields = new Set([...Object.keys(left.usage), ...Object.keys(right.usage)]) as Set<keyof typeof left.usage>
-      for (const field of fields) if (left.usage[field] !== right.usage[field]) return false
-    } else if (a[key] !== b[key]) return false
-  }
-  if (left.events.length !== right.events.length) return false
-  if (!left.events.every((event, index) => event.t === right.events[index]?.t && event.text === right.events[index]?.text)) return false
-  const efforts = left.efforts ?? []
-  const otherEfforts = right.efforts ?? []
-  return efforts.length === otherEfforts.length && efforts.every((effort, index) => effort === otherEfforts[index])
+/** Settings can fall back to session/route metadata from the last run. */
+function sameRoute(a: PredictStatus | null, b: PredictStatus | null): boolean {
+  const x = a?.efforts
+  const y = b?.efforts
+  return a?.sessionProvider === b?.sessionProvider && a?.sessionModel === b?.sessionModel
+    && a?.provider === b?.provider && a?.model === b?.model
+    && (x === y || (!!x && x.length === y?.length && x.every((value, i) => value === y[i])))
+}
+
+/** Compare just what the compact prediction view displays. */
+function sameSummary(a: PredictStatus, b: PredictStatus): boolean {
+  return a.active === b.active && a.error === b.error && a.output === b.output && a.empty === b.empty
+    && a.provider === b.provider && a.model === b.model
+    && a.usage?.elapsedMs === b.usage?.elapsedMs && a.usage?.cached === b.usage?.cached
+}
+
+function sameUsage(a: PredictStatus['usage'], b: PredictStatus['usage']): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  let key: keyof typeof a
+  for (key in a) if (a[key] !== b[key]) return false
+  for (key in b) if (b[key] !== a[key]) return false
+  return true
+}
+
+function sameTrace(a: PredictStatus, b: PredictStatus): boolean {
+  return a.reasoning === b.reasoning && a.effort === b.effort && a.startedAt === b.startedAt
+    && a.scene === b.scene && a.shape === b.shape && a.intent === b.intent
+    && a.learningSamples?.style === b.learningSamples?.style && a.learningSamples?.intent === b.learningSamples?.intent
+    && a.inputTokens === b.inputTokens && a.contextWindow === b.contextWindow
+    && sameUsage(a.usage, b.usage) && sameEvents(a.events, b.events)
 }
 
 /** The host observes runs across sessions. Show only the bound conversation. */
@@ -240,8 +264,12 @@ export function updatePanel(next: PredictStatus | null): void {
     if (!status?.active) return
     next = null
   }
-  if (sameStatus(status, next)) return
+  const previous = status
+  if (previous === next) return
   status = next
+  if (settingsViews.size && !sameRoute(previous, next)) return refreshControls()
+  if (!panel) return
+  if (previous && next && sameSummary(previous, next) && (tab !== 'trace' || sameTrace(previous, next))) return
   refreshPanel()
 }
 
@@ -274,14 +302,14 @@ export function panelRoute(): RouteInfo | null {
 async function resolveRoute(): Promise<void> {
   const revision = ++routeRevision
   routeInfo = null
-  refreshPanel()
+  refreshControls()
   const bridge = getActiveBridge()
   if (bridge === null) return
   const { provider = '', model = '' } = getRouteChoice()
   const info = await bridge.routeInfo(provider, model, sessionId)
   if (revision !== routeRevision || bridge !== getActiveBridge()) return
   routeInfo = info
-  refreshPanel()
+  refreshControls()
 }
 
 /** The latest status the panel has seen. */
@@ -305,6 +333,6 @@ export function loadPanelRoutes(): void {
     if (list.length === 0) modelLists.delete(bridge)
     if (bridge !== getActiveBridge() || !settingsViews.size) return
     choices = list
-    refreshPanel()
+    refreshControls()
   })
 }

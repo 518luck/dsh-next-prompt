@@ -77,10 +77,10 @@ export interface PredictControls {
   requestNow(): void
   /** Cancel any scheduled or in-flight request and drop the overlay. */
   clear(): void
-  /** Accept the visible prediction into the composer. */
-  accept(key?: AcceptKey): boolean
+  /** Key handlers can reuse the editor they just resolved for this session. */
+  accept(key?: AcceptKey, editor?: HTMLElement): boolean
   /** A prediction (not just the pending line) is on screen. */
-  visible(): boolean
+  visible(editor?: HTMLElement): boolean
   /** The currently actionable ghost, excluding dismissed or outdated results. */
   suggestion(): string | undefined
   /** The last prediction for this reply, independent of editor content. */
@@ -103,6 +103,7 @@ interface Shown {
   readonly text: string
   readonly startedAt: number
   readonly attemptId: string
+  readonly sourceRecordId?: string
   readonly scene?: string
   readonly shape?: string
 }
@@ -121,6 +122,19 @@ interface RequestSnapshot {
   readonly route: ReturnType<typeof getRouteChoice>
   readonly key: string
   readonly assistantShape?: string
+  /** Populated on dispatch only. Reuse the counts on a manual refresh. */
+  counts?: { assistants: number; routed: number }
+}
+
+function routeCounts(turns: readonly WireTurn[]): { assistants: number; routed: number } {
+  let assistants = 0
+  let routed = 0
+  for (const turn of turns) {
+    if (turn.role !== 'assistant') continue
+    assistants++
+    if (turn.provider !== undefined && turn.model !== undefined) routed++
+  }
+  return { assistants, routed }
 }
 
 /**
@@ -133,7 +147,8 @@ export function usePredict(input: PredictInput): PredictControls {
   const inputRef = useRef(input)
   inputRef.current = input
   const snapshotRef = useRef<RequestSnapshot | null>(null)
-  const cacheRef = useRef(new PredictionCache<Shown>())
+  const cacheRef = useRef<PredictionCache<Shown> | null>(null)
+  const cache = cacheRef.current ??= new PredictionCache<Shown>()
   const overlayHostRef = useRef<HTMLElement | null>(null)
   const shownRef = useRef<Shown | null>(null)
   const acceptedRef = useRef<Shown | null>(null)
@@ -198,14 +213,19 @@ export function usePredict(input: PredictInput): PredictControls {
   const clear = useCallback((reason: 'typing' | 'cancelled' = 'cancelled'): void => {
     // Manual refresh is based on the conversation, so editing the draft does
     // not invalidate it. Session, turn, visibility and permission changes do.
-    if (reason === 'typing' && manualSession.current === inputRef.current.sessionId) return
+    if (reason === 'typing') {
+      if (manualSession.current === inputRef.current.sessionId) return
+      // One edit can emit paste, beforeinput, input and a React draft update.
+      // Only its first signal has an active ticket or ghost to retire.
+      if (!cache.pending && !overlayHostRef.current && !shownRef.current) return
+    }
     if (manualSession.current !== null) {
       manualSession.current = null
       refreshPanel()
     }
     cancelMetricRef.current?.(reason)
     cancelMetricRef.current = null
-    cacheRef.current.cancel()
+    cache.cancel()
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current)
       timerRef.current = null
@@ -218,37 +238,42 @@ export function usePredict(input: PredictInput): PredictControls {
       overlayHostRef.current = null
       setActivity('idle')
     }
-  }, [])
+  }, [cache])
 
   const request = useCallback((mode: 'auto' | 'manual' = 'auto'): void => {
     const bridge: PredictBridge | null = getActiveBridge()
     const now = Date.now()
     const note = (text: string): void => {
       const last = noteRef.current
-      if (last !== null && last.text === text && now - last.at < 1000) return
-      noteRef.current = { text, at: now }
+      const at = Date.now()
+      if (last !== null && last.text === text && at - last.at < 1000) return
+      noteRef.current = { text, at }
       bridge?.note(text)
     }
     if (!getPrefs().enabled) { note('disabled by preference'); clear(); return }
     if (document.visibilityState === 'hidden') { clear(); return }
-    if (dialogOpen()) { note('dialog open'); clear(); return }
     if (inputRef.current.sessionRunning) { note('session running'); clear(); return }
     const live = liveRef.current
     if (live.phase !== 'plain') { note(`phase=${live.phase}`); clear(); return }
     if (live.blocked || inputRef.current.blocked) { clear(); return }
     if (live.removed) { note('session removed'); clear(); return }
-    if (mode === 'auto' && live.draft !== '') { clear('typing'); return }
+    const hasDraft = mode === 'auto' && live.draft !== ''
+    // Idle draft focus needs no DOM scan. An existing prediction still
+    // respects a dialog cancellation, including during a manual refresh.
+    if (hasDraft && !cache.pending && !overlayHostRef.current) return
+    if (dialogOpen()) { note('dialog open'); clear(); return }
+    if (hasDraft) { clear('typing'); return }
 
     const captured = snapshot()
     const { key } = captured
     // Context and bridge readiness events retry when data actually arrives.
     if (captured.request.turns.at(-1)?.role !== 'assistant') { clear(); return }
-    const cache = cacheRef.current
     const changed = cache.sync(key)
     if (changed || mode === 'manual') {
       if (mode === 'manual') {
         // Keep the previous text visible while the replacement is in flight.
-        const prior = cache.read(key)?.text ?? (previewRef.current?.key === key ? previewRef.current.text : undefined)
+        const prior = dismissedKeyRef.current === key ? undefined
+          : cache.read(key)?.text ?? (previewRef.current?.key === key ? previewRef.current.text : undefined)
         previewRef.current = { key, ...(prior && { text: prior }) }
         acceptedRef.current = null
       } else previewRef.current = null
@@ -275,6 +300,7 @@ export function usePredict(input: PredictInput): PredictControls {
       displayRef.current = { value, id }
       bridge.metric({
         kind: 'shown', id, attemptId: value.attemptId, mode: value.mode,
+        ...(value.sourceRecordId && getPrefs().saveContexts && { sourceRecordId: value.sourceRecordId }),
         length: Array.from(value.text).length, delayMs: Math.max(0, Date.now() - value.startedAt),
         ...(value.scene === undefined ? {} : { scene: value.scene }),
         ...(value.shape === undefined ? {} : { shape: value.shape }),
@@ -286,19 +312,6 @@ export function usePredict(input: PredictInput): PredictControls {
       return
     }
 
-    const turns = captured.request.turns
-    let assistants = 0
-    let routed = 0
-    for (const turn of turns) {
-      if (turn.role !== 'assistant') continue
-      assistants++
-      if (turn.provider !== undefined && turn.model !== undefined) routed++
-    }
-    note(`requesting (${turns.length} turns, ${assistants} assistant, ${routed} routed, ${mode})`)
-    if (routed < assistants && captured.assistantShape !== undefined) {
-      note(`shape: ${captured.assistantShape}`)
-    }
-
     const attemptId = eventId()
     const log = (outcome: NonNullable<MetricInput['outcome']>, usage?: PredictionUsage): void => {
       if (!getPrefs().metrics) return
@@ -307,10 +320,9 @@ export function usePredict(input: PredictInput): PredictControls {
     }
     cancelMetricRef.current = log
     const ticket = cache.begin(key)
-    const controller = new AbortController()
-    abortRef.current = controller
     const isCurrent = (): boolean => {
-      if (controller.signal.aborted || !cache.owns(ticket)) return false
+      // clear() always retires the ticket before aborting its transport.
+      if (!cache.owns(ticket)) return false
       if (snapshot().key === ticket.key) return true
       // A newer reply may already be visible before its effect runs.
       clear()
@@ -318,10 +330,10 @@ export function usePredict(input: PredictInput): PredictControls {
     }
     const eligible = (): boolean => {
       const current = liveRef.current
-      return document.visibilityState !== 'hidden' && !dialogOpen() && getPrefs().enabled
+      return document.visibilityState !== 'hidden' && getPrefs().enabled
         && (mode === 'manual' || current.draft === '') && current.phase === 'plain'
-        && !current.removed && !current.blocked && !inputRef.current.blocked && editorHost(inputRef.current.sessionId) === host
-        && !inputRef.current.sessionRunning
+        && !current.removed && !current.blocked && !inputRef.current.blocked
+        && !inputRef.current.sessionRunning && !dialogOpen()
     }
     const settle = (value?: Shown): boolean => {
       if (!isCurrent() || !cache.finish(ticket, value)) return false
@@ -337,7 +349,14 @@ export function usePredict(input: PredictInput): PredictControls {
       // Do not clear timers, spinners or pending state belonging to a newer run.
       if (!isCurrent()) return
       timerRef.current = null
-      if (!eligible()) { clear(); return }
+      if (!eligible() || editorHost(inputRef.current.sessionId) !== host) { clear(); return }
+      // A cancelled debounce has no transport and needs no diagnostic scan.
+      const dispatched = snapshot()
+      const { assistants, routed } = dispatched.counts ??= routeCounts(dispatched.request.turns)
+      note(`requesting (${dispatched.request.turns.length} turns, ${assistants} assistant, ${routed} routed, ${mode})`)
+      if (routed < assistants && dispatched.assistantShape !== undefined) note(`shape: ${dispatched.assistantShape}`)
+      const controller = new AbortController()
+      abortRef.current = controller
       overlayHostRef.current = host
       if (liveRef.current.draft === '') showPending(host)
       if (mode === 'manual') {
@@ -354,13 +373,14 @@ export function usePredict(input: PredictInput): PredictControls {
       // Read consent at dispatch, outside the reusable snapshot and its cache key.
       const prefs = getPrefs()
       void bridge.predict({
-        ...snapshot().request, mode,
+        ...dispatched.request, mode,
         ...(prefs.metrics && prefs.saveContexts ? { captureId: attemptId } : {}),
-      }, controller.signal).then(({ text, empty, scene, shape, previous, usage }) => {
+      }, controller.signal).then(({ text, empty, scene, shape, previous, usage, sourceRecordId }) => {
         if (!isCurrent()) return
         if (!eligible()) { clear(); return }
         const value: Shown = {
           ...base, text,
+          ...(prefs.saveContexts && sourceRecordId && { sourceRecordId }),
           ...(scene === undefined ? {} : { scene }),
           ...(shape === undefined ? {} : { shape }),
         }
@@ -372,7 +392,10 @@ export function usePredict(input: PredictInput): PredictControls {
             if (previous && !usage?.cached) learnPreferences(previous.shape, previous.intent, previous.reply)
           }
           log(outcome, usage)
-          show(value)
+          // A change of focus affects the shared overlay, not the completed
+          // prediction for this session. Refocusing can paint the cached result.
+          if (editorHost(inputRef.current.sessionId) === host) show(value)
+          else hideSuggestion(host)
         }
       }).catch(() => {
         if (settle()) {
@@ -383,15 +406,16 @@ export function usePredict(input: PredictInput): PredictControls {
     }
     if (mode === 'manual') attempt()
     else timerRef.current = window.setTimeout(attempt, SETTLE_MS)
-  }, [clear, liveRef, snapshot])
+  }, [cache, clear, liveRef, snapshot])
 
   const requestNow = useCallback((): void => request('manual'), [request])
 
-  const visible = useCallback((): boolean => {
+  const visible = useCallback((editor?: HTMLElement): boolean => {
     const live = liveRef.current
     return document.visibilityState !== 'hidden' && getPrefs().enabled && live.draft === '' && live.phase === 'plain' && !live.removed && !live.blocked && !inputRef.current.blocked
       && !inputRef.current.sessionRunning
-      && suggestionVisible(editorHost(inputRef.current.sessionId)) && shownRef.current?.key === snapshot().key
+      && shownRef.current !== null && suggestionVisible(editor ?? editorHost(inputRef.current.sessionId))
+      && shownRef.current.key === snapshot().key
   }, [liveRef, snapshot])
 
   const recordDecision = useCallback((kind: 'accepted' | 'dismissed', key?: AcceptKey): void => {
@@ -411,14 +435,13 @@ export function usePredict(input: PredictInput): PredictControls {
     clear()
   }, [clear, recordDecision, snapshot])
 
-  const accept = useCallback((key?: AcceptKey): boolean => {
+  const accept = useCallback((key?: AcceptKey, editor?: HTMLElement): boolean => {
     // Check at keydown time too: effects may not have processed the latest
     // conversation or settings change yet, and hidden cached text is not UI.
-    if (!visible()) return false
     const shown = shownRef.current
     if (shown === null || shown.text === '') return false
-    const host = editorHost(inputRef.current.sessionId)
-    if (host === null || host !== overlayHostRef.current) return false
+    const host = editor ?? editorHost(inputRef.current.sessionId)
+    if (host === null || host !== overlayHostRef.current || !visible(host)) return false
     const actions = liveRef.current.inputActions
     focusEditor(host)
     if (typeof actions.captureInsertion === 'function' && typeof actions.insertText === 'function') {
@@ -528,8 +551,8 @@ export function usePredict(input: PredictInput): PredictControls {
     const live = liveRef.current
     if (!getPrefs().enabled || live.removed || inputRef.current.sessionRunning) return
     const { key, request } = snapshot()
-    if (request.turns.at(-1)?.role !== 'assistant') return
-    const local = cacheRef.current.read(key)
+    if (dismissedKeyRef.current === key || request.turns.at(-1)?.role !== 'assistant') return
+    const local = cache.read(key)
     if (local) return local.text
     if (previewRef.current?.key === key) return previewRef.current.text
     // Only an open panel with a draft needs this lookup. Never probe with

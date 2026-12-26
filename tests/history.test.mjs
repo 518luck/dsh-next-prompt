@@ -117,6 +117,31 @@ test('prefixMatches keeps conversation order, newest last', () => {
   assert.deepEqual(prefixMatches(['Edit the file'], 'edit'), [])
 })
 
+test('prefix search skips nonmatches in both directions and remains case-sensitive', () => {
+  const c = composer(['edit one', 'Edit the file', 'edit two', 'Edit again'])
+  c.state.draft = 'edit'
+  for (const [key, text] of [
+    ['ArrowUp', 'edit two'], ['ArrowUp', 'edit one'], ['ArrowUp', 'edit one'],
+    ['ArrowDown', 'edit two'], ['ArrowDown', 'edit'],
+  ]) {
+    assert.equal(c.handleArrow(key), true)
+    assert.equal(c.state.draft, text)
+  }
+})
+
+test('nearby matches do not visit the rest of a long history on each key', () => {
+  const history = Array.from({ length: 10_000 }, (_, i) => 'prompt ' + i)
+  let reads = 0
+  const c = composer(new Proxy(history, { get(target, key) {
+    if (/^\d+$/.test(String(key))) reads++
+    return target[key]
+  } }))
+  c.state.draft = 'prompt'
+  for (const key of ['ArrowUp', 'ArrowUp', 'ArrowDown']) assert.equal(c.handleArrow(key), true)
+  assert.equal(c.state.draft, 'prompt 9999')
+  assert.ok(reads <= 5, `only the anchor and nearest hit should be read, got ${reads}`)
+})
+
 test('an edit ends the browse session so ↓ stops restoring the old line', () => {
   const c = composer(HISTORY)
   c.state.draft = '修改'

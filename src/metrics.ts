@@ -19,6 +19,8 @@ export interface MetricInput {
   /** A fresh id per display, shared by its decision and eventual submission. */
   readonly id?: string
   readonly attemptId?: string
+  /** A reused suggestion can come from a different, already recorded attempt. */
+  readonly sourceRecordId?: string
   readonly mode?: 'auto' | 'manual'
   readonly outcome?: 'ready' | 'silent' | 'failed' | 'cancelled' | 'typing'
   readonly delayMs?: number
@@ -46,6 +48,7 @@ export function metricLine(event: MetricInput): string | undefined {
   const record = {
     ts: Date.now(), v: 3, kind: event.kind,
     id: metricId(event.id), attemptId: metricId(event.attemptId),
+    sourceRecordId: event.kind === 'shown' ? metricId(event.sourceRecordId) : undefined,
     mode: label(event.mode, ['auto', 'manual']),
     outcome: label(event.outcome, ['ready', 'silent', 'failed', 'cancelled', 'typing']),
     key: label(event.key, ['Tab', 'ArrowRight']),

@@ -2,11 +2,8 @@
  * The prediction overlay: the predicted next message, ghosted in the empty
  * composer with an accept hint, plus the trace popover.
  *
- * Vanilla DOM (like the plugin's other overlays) so it can be driven from event
- * handlers without re-rendering the composer. Everything here is event driven:
- * a ResizeObserver plus window/document events replace the 250ms polling the
- * previous implementation used (a module-level interval survives module
- * reloads and stacks across windows — the leak this design avoids).
+ * Visible surfaces share viewport events. Only a painted suggestion observes
+ * its editor, the hint preference and dialogs mounted above it.
  *
  * @module dsh-next-prompt/client/overlay
  */
@@ -39,7 +36,7 @@ let hintNode: HTMLSpanElement | null = null
 let placeholderCard: HTMLElement | null = null
 let bridgeDisposer: (() => void) | null = null
 let prefsDisposer: (() => void) | null = null
-/** Watches for a dialog mounting over the composer; released in disposeOverlay. */
+/** Watches for a dialog mounting over a visible suggestion. */
 let dialogObserver: MutationObserver | null = null
 let layoutNeedsMeasure = false
 const layoutFrame = frameTask(() => {
@@ -76,8 +73,9 @@ let current: Painted | null = null
 let grown: { host: HTMLElement; prev: string; resting: number } | null = null
 /** Layout observer for the overlay's lifetime. */
 let layoutObserver: ResizeObserver | null = null
-/** Document-level listeners registered by {@link installStyle}, for disposal. */
+/** Document-level listeners live with the plugin, viewport listeners with the visible surfaces. */
 let installed = false
+let watchingViewport = false
 let openSettings: (() => boolean) | undefined
 
 /** One painted suggestion. */
@@ -96,6 +94,7 @@ interface Painted {
 
 /** The popover element, or null when closed. */
 let traceNode: HTMLDivElement | null = null
+let traceAnchor: HTMLElement | null = null
 let traceIterator: AsyncIterator<PredictStatus> | null = null
 /** Cancels the in-flight subscription when the panel closes. */
 let traceAbort: AbortController | null = null
@@ -132,6 +131,7 @@ function toggleTrace(): void {
   el.className = 'dsh-np-trace'
   document.body.appendChild(el)
   traceNode = el
+  syncViewportListeners()
   // The compact view and its trace have different heights.
   const size = new ResizeObserver(() => { if (traceNode === el) scheduleLayout(false) })
   size.observe(el)
@@ -169,9 +169,9 @@ function toggleTrace(): void {
  */
 function placeTrace(el: HTMLDivElement): void {
   const GAP = 8
-  const button = composerCard(el.dataset.npSession)?.querySelector<HTMLElement>('.dsh-np-trace-trigger')
+  traceAnchor = composerCard(el.dataset.npSession)?.querySelector<HTMLElement>('.dsh-np-trace-trigger')
     ?? document.querySelector<HTMLElement>('.dsh-np-trace-trigger')
-  const anchor = button?.getBoundingClientRect()
+  const anchor = traceAnchor?.getBoundingClientRect()
   const width = Math.min(370, window.innerWidth - 16)
   styleValue(el, 'width', `${width}px`)
   const height = el.offsetHeight || 240
@@ -191,6 +191,8 @@ function closeTrace(): void {
   traceDisposers = []
   traceNode?.remove()
   traceNode = null
+  traceAnchor = null
+  syncViewportListeners()
   forgetPanel()
   stopTraceStream()
   if (node === null) {
@@ -361,7 +363,7 @@ function ensureStyle(): void {
 }
 
 /**
- * Install the overlay stylesheet and the layout listeners. Called once from the
+ * Install the overlay stylesheet and lifecycle listeners. Called once from the
  * plugin body so the placeholder rule exists before the first prediction.
  */
 export function installStyle(navigate?: () => boolean): void {
@@ -369,8 +371,6 @@ export function installStyle(navigate?: () => boolean): void {
   ensureStyle()
   if (installed) return
   installed = true
-  window.addEventListener('resize', onViewportChange, { passive: true })
-  window.addEventListener('scroll', onViewportScroll, { passive: true, capture: true })
   document.addEventListener('visibilitychange', onVisibilityChange)
   bridgeDisposer = subscribeActiveBridge(() => {
     stopTraceStream()
@@ -378,18 +378,22 @@ export function installStyle(navigate?: () => boolean): void {
     loadPanelRoutes()
     startTraceStream()
   })
-  // A visible suggestion must re-evaluate the hint the moment showHint flips:
-  // the cheap repaint path only repositions, so force one measuring pass.
-  prefsDisposer = subscribePrefs(() => { scheduleLayout(true) })
-  // A dialog opening does not move or resize the composer, so no layout event
-  // fires; the observer is what retires a visible ghost the moment a modal
-  // mounts. The callback is free while nothing is showing.
-  dialogObserver = new MutationObserver(() => {
-    if (current !== null && dialogOpen()) hideSuggestion()
-  })
-  dialogObserver.observe(document.body, { childList: true, subtree: true })
   // Older builds left this never-cleared flag behind; nothing reads it now.
   try { window.localStorage.removeItem('dsh-next-prompt.accepted') } catch { /* storage unavailable */ }
+}
+
+/** No scroll or resize work during ordinary typing, generation or background use. */
+function syncViewportListeners(): void {
+  const needed = !document.hidden && (node !== null || traceNode !== null)
+  if (needed === watchingViewport) return
+  watchingViewport = needed
+  if (needed) {
+    window.addEventListener('resize', onViewportChange, { passive: true })
+    window.addEventListener('scroll', onViewportScroll, { passive: true, capture: true })
+  } else {
+    window.removeEventListener('resize', onViewportChange)
+    window.removeEventListener('scroll', onViewportScroll, true)
+  }
 }
 
 /** One layout pass for an entire scroll/resize/observer burst. */
@@ -400,19 +404,29 @@ function scheduleLayout(measure: boolean): void {
 }
 function onViewportChange(): void { scheduleLayout(true) }
 function onViewportScroll(event: Event): void {
-  // Scrolling the panel's own contents cannot move its anchor or the composer.
-  if (traceNode !== null && event.target instanceof Node && traceNode.contains(event.target)) return
+  // A sibling message list or sidebar scroll cannot move either anchor.
+  const target = event.target
+  if (target instanceof Element) {
+    if (traceNode?.contains(target)) return
+    const movesEditor = node && current && target.contains(current.host)
+    const movesPanel = traceNode && (!traceAnchor?.isConnected || target.contains(traceAnchor))
+    if (!movesEditor && !movesPanel) return
+  }
   scheduleLayout(false)
 }
 function onVisibilityChange(): void {
+  syncViewportListeners()
   if (document.hidden) {
     layoutFrame.cancel()
     suspendPanel()
     stopTraceStream()
-    stopTick()
+    disconnectSuggestionObservers()
     return
   }
-  if (node !== null) startTick()
+  if (node !== null) {
+    if (dialogOpen()) hideSuggestion()
+    else observeSuggestion()
+  }
   scheduleLayout(true)
   refreshPanel()
   startTraceStream()
@@ -426,7 +440,7 @@ export function suggestionVisible(host?: HTMLElement | null): boolean {
 /** Remove the overlay (idempotent). */
 export function hideSuggestion(owner?: HTMLElement): void {
   if (owner && current?.host !== owner) return
-  stopTick()
+  disconnectSuggestionObservers()
   if (traceNode === null) layoutFrame.cancel()
   layoutNeedsMeasure = false
   // The open panel owns its subscription independently of the suggestion.
@@ -437,6 +451,7 @@ export function hideSuggestion(owner?: HTMLElement): void {
   if (node !== null) {
     node.remove()
     node = null
+    syncViewportListeners()
     refreshPanel()
   }
   textNode = null
@@ -444,36 +459,53 @@ export function hideSuggestion(owner?: HTMLElement): void {
   if (traceNode !== null && resized) scheduleLayout(false)
 }
 
-/**
- * Start observing layout while the overlay is on screen.
- *
- * No polling: the card and the host are observed, so a sidebar toggle, a
- * remount or a resize all repaint. This is the only correct way to follow
- * geometry that changes without an event of its own.
- */
-function startTick(): void {
+/** Inspect only the affected subtree. Text updates need no selector lookup. */
+function mountsDialog(change: MutationRecord): boolean {
+  if (change.type === 'attributes') {
+    const target = change.target
+    return target instanceof Element && target.isConnected && target.matches(DIALOG_SURFACE)
+  }
+  for (const added of change.addedNodes) {
+    if (added instanceof Element && added.isConnected
+      && (added.matches(DIALOG_SURFACE) || added.querySelector(DIALOG_SURFACE))) return true
+  }
+  return false
+}
+
+function observeSuggestion(): void {
   if (layoutObserver !== null || document.hidden) return
   const observer = new ResizeObserver(() => { scheduleLayout(true) })
   const card = current?.host.closest<HTMLElement>(COMPOSER_CARD) ?? null
   if (card !== null) observer.observe(card)
   if (current !== null) observer.observe(current.host)
   layoutObserver = observer
+  // A modal can cover the editor without resizing it. Only observe the page
+  // while a ghost is painted, never during idle typing or streamed replies.
+  dialogObserver = new MutationObserver(changes => {
+    if (!current?.host.isConnected || changes.some(mountsDialog)) hideSuggestion()
+  })
+  dialogObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['role'] })
+  let showHint = getPrefs().showHint
+  prefsDisposer = subscribePrefs(() => {
+    const next = getPrefs().showHint
+    if (next === showHint) return
+    showHint = next
+    scheduleLayout(true)
+  })
 }
 
-/** Stop observing layout. */
-function stopTick(): void {
+function disconnectSuggestionObservers(): void {
   layoutObserver?.disconnect()
   layoutObserver = null
+  dialogObserver?.disconnect()
+  dialogObserver = null
+  prefsDisposer?.()
+  prefsDisposer = null
 }
 
 /** Repaint if the overlay is still valid; drop it when its host died. */
 function repaint(measure: boolean): void {
-  if (node === null || current === null) return
-  if (!current.host.isConnected) {
-    hideSuggestion()
-    return
-  }
-  if (!paint(measure)) hideSuggestion()
+  if (node !== null && !paint(measure)) hideSuggestion()
 }
 
 /**
@@ -484,10 +516,7 @@ function paint(measure = true): boolean {
   const painted = current
   const el = node
   if (painted === null || el === null || textNode === null || hintNode === null || document.hidden) return false
-  if (!painted.host.isConnected || editorText(painted.host).trim() !== '' || dialogOpen()) {
-    hideSuggestion()
-    return false
-  }
+  if (!painted.host.isConnected || editorText(painted.host).trim() !== '') return false
   const previous = geometry
   if (!measure && previous?.host === painted.host) {
     const rect = painted.host.getBoundingClientRect()
@@ -608,7 +637,8 @@ export function showSuggestion(text: string, host: HTMLElement, options: ShowOpt
     hideSuggestion()
     return false
   }
-  startTick()
+  syncViewportListeners()
+  observeSuggestion()
   refreshPanel()
   return true
 }
@@ -625,15 +655,9 @@ export function disposeOverlay(): void {
   hideSuggestion()
   if (installed) {
     installed = false
-    window.removeEventListener('resize', onViewportChange)
-    window.removeEventListener('scroll', onViewportScroll, true)
     document.removeEventListener('visibilitychange', onVisibilityChange)
     bridgeDisposer?.()
     bridgeDisposer = null
-    prefsDisposer?.()
-    prefsDisposer = null
-    dialogObserver?.disconnect()
-    dialogObserver = null
   }
 }
 

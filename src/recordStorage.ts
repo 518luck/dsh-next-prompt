@@ -7,6 +7,13 @@ import type { PredictionRecord, StorageTarget, StorageUsage } from './recordType
 const MiB = 1024 * 1024
 const DEFAULT_LIMITS = { maxCount: 100, maxBytes: 100 * MiB, metricFileBytes: 20 * MiB }
 const CONTEXT_FILE = /^prediction-(\d{13})\.json$/
+type ContextFile = { path: string; stamp: number; size: number }
+
+// UTF-8 needs at most three bytes per UTF-16 code unit. Only scan large
+// strings when the exact size can change the decision to allocate a buffer.
+function oversized(text: string, limit: number): boolean {
+  return text.length > limit || (text.length * 3 > limit && Buffer.byteLength(text) > limit)
+}
 
 /** Missing files are normal on first use. Surface all other errors to settings. */
 async function orMissing<T>(operation: Promise<T>, fallback: T): Promise<T> {
@@ -25,6 +32,7 @@ export class RecordStorage {
   private readonly limits: typeof DEFAULT_LIMITS
   private pending: Promise<unknown> = Promise.resolve()
   private batch: string[] | undefined
+  private contextBatch: { files: ContextFile[] | undefined } | undefined
 
   constructor(directory: string, limits: Partial<typeof DEFAULT_LIMITS> = {}) {
     this.directory = directory
@@ -34,9 +42,10 @@ export class RecordStorage {
     this.limits = { ...DEFAULT_LIMITS, ...limits }
   }
 
-  /** Reads and clears are barriers. Only adjacent metric events may coalesce. */
+  /** Reads, clears and changes of record type end the current batch. */
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     this.batch = undefined
+    this.contextBatch = undefined
     const result = this.pending.then(operation)
     this.pending = result.catch(() => {})
     return result
@@ -78,26 +87,36 @@ export class RecordStorage {
     if (batch) await appendFile(this.metrics, batch, { mode: 0o600 })
   }
 
-  private async contextFiles() {
+  private async contextNames() {
     const entries = await orMissing(readdir(this.contexts, { withFileTypes: true }), [])
-    const names = entries.filter(e => e.isFile() && CONTEXT_FILE.test(e.name)).map(e => e.name).sort()
-    return Promise.all(names.map(async name => {
+    return entries.filter(e => e.isFile() && CONTEXT_FILE.test(e.name)).map(e => e.name)
+  }
+
+  private async contextFiles(): Promise<ContextFile[]> {
+    const names = await this.contextNames()
+    return Promise.all(names.sort().map(async name => {
       const path = join(this.contexts, name)
       return { path, stamp: Number(CONTEXT_FILE.exec(name)![1]), size: (await stat(path)).size }
     }))
   }
 
   save(record: PredictionRecord): void {
+    // Only saves already queued together share file sizes. Each new burst
+    // observes edits on disk, and a failed mutation forces a fresh scan.
+    const batch = this.contextBatch ?? { files: undefined }
     this.write(async () => {
+      if (this.contextBatch === batch) this.contextBatch = undefined
       const { maxCount, maxBytes } = this.limits
       // Avoid allocating another copy when the transcript alone already exceeds the budget.
       const transcript = record.request.messages[0]?.content[0]?.text ?? ''
-      if (maxCount < 1 || Buffer.byteLength(transcript) > maxBytes) return
-      const data = JSON.stringify(record)
-      const bytes = Buffer.byteLength(data)
-      if (bytes > maxBytes) return
-      await mkdir(this.contexts, { recursive: true, mode: 0o700 })
-      const files = await this.contextFiles()
+      if (maxCount < 1 || oversized(transcript, maxBytes)) return
+      const json = JSON.stringify(record)
+      if (oversized(json, maxBytes)) return
+      const data = Buffer.from(json)
+      const bytes = data.byteLength
+      if (!batch.files) await mkdir(this.contexts, { recursive: true, mode: 0o700 })
+      const files = batch.files ?? await this.contextFiles()
+      batch.files = undefined
       let total = files.reduce((sum, file) => sum + file.size, bytes)
       // A burst may finish within one millisecond. Preserve insertion order on disk.
       const stamp = Math.max(Date.now(), (files.at(-1)?.stamp ?? 0) + 1)
@@ -108,7 +127,10 @@ export class RecordStorage {
       }
       const path = join(this.contexts, `prediction-${String(stamp).padStart(13, '0')}.json`)
       await writeFile(path, data, { flag: 'wx', mode: 0o600 })
+      files.push({ path, stamp, size: bytes })
+      batch.files = files
     })
+    this.contextBatch = batch
   }
 
   private async readUsage(): Promise<StorageUsage> {
@@ -129,7 +151,11 @@ export class RecordStorage {
   clear(target: StorageTarget): Promise<StorageUsage> {
     return this.enqueue(async () => {
       if (target === 'contexts') {
-        for (const file of await this.contextFiles()) await unlink(file.path)
+        const names = await this.contextNames()
+        // Keep the queue barrier even if one of the deletes fails.
+        const results = await Promise.allSettled(names.map(name => unlink(join(this.contexts, name))))
+        const failure = results.find(result => result.status === 'rejected')
+        if (failure) throw failure.reason
       } else if (target === 'metrics') {
         await orMissing(unlink(this.metrics), undefined)
         await orMissing(unlink(this.rotated), undefined)

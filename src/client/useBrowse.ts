@@ -13,7 +13,7 @@
 import { useCallback } from 'react'
 import { editorHost, editorSelectionOffsets } from './editor.ts'
 import type { BrowseState } from './browse.ts'
-import { prefixMatches, RESET_BROWSE } from './browse.ts'
+import { RESET_BROWSE, stepPrefix } from './browse.ts'
 import type { LiveComposer } from './usePredict.ts'
 
 /** What the composer hands the hook. */
@@ -26,7 +26,7 @@ export interface BrowseInput {
 /** The key handlers. */
 export interface BrowseControls {
   /** ↑/↓ browse or prefix search. */
-  handleArrow(event: KeyboardEvent): boolean
+  handleArrow(event: KeyboardEvent, host?: HTMLElement): boolean
 }
 
 /**
@@ -37,9 +37,7 @@ export interface BrowseControls {
 export function useBrowse(input: BrowseInput): BrowseControls {
   const { liveRef, historyRef, browseRef } = input
 
-  const recall = useCallback((index: number): string => historyRef.current[index] ?? '', [historyRef])
-
-  const handleArrow = useCallback((event: KeyboardEvent): boolean => {
+  const handleArrow = useCallback((event: KeyboardEvent, editor?: HTMLElement): boolean => {
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false
     if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false
     const history = historyRef.current
@@ -48,7 +46,7 @@ export function useBrowse(input: BrowseInput): BrowseControls {
     // Native caret-down on the live line.
     if (event.key === 'ArrowDown' && browse.index === -1) return false
     const { draft, inputActions } = liveRef.current
-    const host = editorHost(liveRef.current.sessionId)
+    const host = editor ?? editorHost(liveRef.current.sessionId)
     if (!host || !inputActions.setDraft || document.activeElement !== host) return false
     // Lexical's insertion span accounts for paragraph breaks and chip nodes.
     // Never replace an active selection or hijack navigation inside a draft.
@@ -68,61 +66,35 @@ export function useBrowse(input: BrowseInput): BrowseControls {
     if (!span || span.start !== span.end || span.end !== draft.length) return false
     const setDraft = (text: string): void => { inputActions.setDraft?.(text) }
 
-    if (event.key === 'ArrowUp') {
-      if (browse.index === -1) {
-        if (draft !== '') {
-          // Prefix search: the typed line is the prefix; recall the most recent
-          // entry starting with it (bash history-search-backward).
-          const matches = prefixMatches(history, draft)
-          if (matches.length === 0) return false
-          const index = matches[matches.length - 1] ?? 0
-          browseRef.current = { index, saved: draft, lastSet: recall(index), prefix: draft }
-          setDraft(recall(index))
-        } else {
-          // Plain recall: save the live line, recall the newest prompt.
-          const index = history.length - 1
-          browseRef.current = { index, saved: '', lastSet: recall(index) }
-          setDraft(recall(index))
-        }
-      } else if (browse.prefix !== undefined) {
-        // Walk further back through prefix matches.
-        const matches = prefixMatches(history, browse.prefix)
-        const position = matches.indexOf(browse.index)
-        if (position > 0) {
-          const index = matches[position - 1] ?? 0
-          browseRef.current = { ...browse, index, lastSet: recall(index) }
-          setDraft(recall(index))
-        }
-      } else {
-        const index = Math.max(0, browse.index - 1)
-        browseRef.current = { ...browse, index, lastSet: recall(index) }
-        setDraft(recall(index))
-      }
-    } else if (browse.prefix !== undefined) {
-      const matches = prefixMatches(history, browse.prefix)
-      const position = matches.indexOf(browse.index)
-      if (position < matches.length - 1) {
-        const index = matches[position + 1] ?? 0
-        browseRef.current = { ...browse, index, lastSet: recall(index) }
-        setDraft(recall(index))
-      } else {
+    const older = event.key === 'ArrowUp'
+    const search = browse.index === -1 && draft !== ''
+      ? { ...RESET_BROWSE, saved: draft, prefix: draft } : browse
+    if (search.prefix !== undefined) {
+      const next = stepPrefix(history, search, older ? -1 : 1)
+      if (next) {
+        browseRef.current = next.state
+        setDraft(next.text)
+      } else if (browse.index === -1) return false
+      else if (!older) {
         // Bottom edge of the prefix matches: restore the typed prefix.
         browseRef.current = RESET_BROWSE
         setDraft(browse.saved)
       }
-    } else if (browse.index + 1 >= history.length) {
+    } else if (!older && browse.index + 1 >= history.length) {
       // Bottom edge: restore the pending line and stop browsing.
       browseRef.current = RESET_BROWSE
       setDraft(browse.saved)
     } else {
-      const index = browse.index + 1
-      browseRef.current = { ...browse, index, lastSet: recall(index) }
-      setDraft(recall(index))
+      const from = browse.index === -1 ? history.length : browse.index
+      const index = older ? Math.max(0, from - 1) : from + 1
+      const text = history[index] ?? ''
+      browseRef.current = { ...browse, index, lastSet: text }
+      setDraft(text)
     }
     event.preventDefault()
     event.stopPropagation()
     return true
-  }, [browseRef, historyRef, liveRef, recall])
+  }, [browseRef, historyRef, liveRef])
 
   return { handleArrow }
 }

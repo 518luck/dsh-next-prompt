@@ -11,7 +11,7 @@
  */
 
 import type { PreferenceHints } from '../config.ts'
-import type { MetricInput, PredictionUsage } from '../metrics.ts'
+import { metricId, type MetricInput, type PredictionUsage } from '../metrics.ts'
 import type { StorageTarget, StorageUsage } from '../recordTypes.ts'
 import type { LearningChange, LearningFrame } from '../learningState.ts'
 import type { Intent, PreviousLabels, Scene, Shape } from '../prompt.ts'
@@ -48,6 +48,7 @@ type CacheLookup = Pick<PredictRequest, 'sessionId' | 'replyId' | 'turns'>
 
 /** One prediction result, including an intentional silence. */
 export interface PredictResult {
+  readonly sourceRecordId?: string
   readonly previous?: PreviousLabels
   readonly usage?: PredictionUsage
   readonly text: string
@@ -419,11 +420,16 @@ function remoteStream<T>(open: (signal: AbortSignal) => unknown, signal?: AbortS
       let inner: AsyncIterator<unknown> | undefined
       let opening: Promise<void> | undefined
       let closed = false
+      // The stream's close event releases outstanding reads, even if the
+      // transport never resolves next(). No per-frame abort listeners.
+      const waiting = new Set<(result: IteratorResult<unknown>) => void>()
       const done = (): IteratorResult<T> => ({ done: true, value: undefined })
       const close = (): void => {
         if (closed) return
         closed = true
         lifetime.abort()
+        for (const finish of waiting) finish(done())
+        waiting.clear()
         signal?.removeEventListener('abort', close)
         try { handle?.dispose?.() } catch { /* transport already closed */ }
         try { void Promise.resolve(inner?.return?.()).catch(() => {}) } catch { /* iterator already closed */ }
@@ -445,10 +451,17 @@ function remoteStream<T>(open: (signal: AbortSignal) => unknown, signal?: AbortS
         async next(): Promise<IteratorResult<T>> {
           if (closed) return done()
           try {
-            await abortable(ready(), lifetime.signal)
+            if (!inner) await abortable(ready(), lifetime.signal)
             while (!closed && inner !== undefined) {
-              const item = await abortable(Promise.resolve(inner.next()), lifetime.signal)
-              if (item.done) { close(); return done() }
+              const reader = inner
+              let finish!: (result: IteratorResult<unknown>) => void
+              const item = await new Promise<IteratorResult<unknown>>((resolve, reject) => {
+                finish = resolve
+                waiting.add(finish)
+                Promise.resolve(reader.next()).then(resolve, reject)
+              })
+              waiting.delete(finish)
+              if (closed || item.done) { close(); return done() }
               const value = unwrap<T>(item.value)
               if (value !== undefined && value !== null) return { done: false, value }
             }
@@ -545,6 +558,7 @@ export function createBridge(ctx: unknown): PredictBridge | null {
           const pending = call.call(api, payload, signal)
           const raw = signal === undefined ? await pending : await abortable(pending, signal)
           return unwrap<{
+            sourceRecordId?: string
             previous?: PreviousLabels
             text?: unknown
             empty?: unknown
@@ -561,9 +575,11 @@ export function createBridge(ctx: unknown): PredictBridge | null {
         const { context: _context, deriveOnly: _deriveOnly, ...structured } = request
         let value = await invoke(compact ? { ...structured, turns: [], deriveOnly: true } : request)
         if (compact && value?.needsContext === true && !signal?.aborted) value = await invoke(structured)
+        const sourceRecordId = metricId(request.captureId) && metricId(value?.sourceRecordId)
         const answer = typeof value?.text === 'string' ? value.text.trim() : ''
         return {
           text: answer,
+          ...(sourceRecordId && { sourceRecordId }),
           empty: value?.empty === true,
           ...(value?.previous && { previous: value.previous }),
           ...(value?.usage === undefined ? {} : { usage: value.usage }),

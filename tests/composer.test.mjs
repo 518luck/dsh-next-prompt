@@ -204,3 +204,47 @@ test('two visible session composers keep history recall in the target session', 
     assert.deepEqual(writes.splice(0), [[id, id + ' history']])
   }
 })
+
+test('native navigation skips document scans and history lookup resolves the card only once', () => {
+  const { host, inputActions, writes } = setup()
+  host.value = 'abc'
+  host.setSelectionRange(3, 3)
+  globalThis.controls = { clear() {}, accept: assert.fail }
+  NextPrompt({
+    sessionId: 's', inputActions,
+    useInput: read => read({ draft: host.value, phase: 'plain' }),
+    useChat: read => read({ nodes: [{ kind: 'user', seq: 1, content: [{ type: 'text', text: 'abcd' }] }] }),
+  })
+  let scans = 0
+  document.querySelectorAll = selector => { scans++; return Element.prototype.querySelectorAll.call(document, selector) }
+  for (const event of [
+    { key: 'ArrowRight' }, { key: 'Tab' }, { key: 'ArrowDown' },
+    { key: 'ArrowUp', shiftKey: true }, { key: 'ArrowUp', metaKey: true },
+    { key: 'Escape', repeat: true },
+  ]) assert.equal(document.emit('keydown', { target: host, ...event }), false)
+  assert.equal(scans, 0)
+  assert.equal(document.emit('keydown', { target: host, key: 'ArrowUp' }), true)
+  assert.deepEqual(writes, ['abcd'])
+  assert.equal(scans, 1)
+})
+
+test('the Lexical caret fallback only walks the text once for a collapsed selection', async t => {
+  const { editorSelectionOffsets } = await import('../src/client/editor.ts')
+  const { host } = setup({ lexical: true })
+  globalThis.NodeFilter = { SHOW_TEXT: 4 }
+  t.after(() => { delete globalThis.NodeFilter })
+  const nodes = [{ textContent: 'abc' }, { textContent: 'def' }]
+  host.contains = node => nodes.includes(node)
+  const selection = { rangeCount: 1, anchorNode: nodes[1], focusNode: nodes[1], anchorOffset: 2, focusOffset: 2 }
+  document.getSelection = () => selection
+  let walks = 0
+  document.createTreeWalker = () => {
+    walks++
+    let i = 0
+    return { nextNode: () => nodes[i++] ?? null }
+  }
+  assert.deepEqual(editorSelectionOffsets(host), { start: 5, end: 5 })
+  assert.equal(walks, 1)
+  selection.focusOffset = 0
+  assert.deepEqual(editorSelectionOffsets(host), { start: 3, end: 5 })
+})

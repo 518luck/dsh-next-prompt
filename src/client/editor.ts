@@ -121,7 +121,8 @@ export function editorSelectionOffsets(
   const inHost = (n: Node): boolean => n === host || host.contains(n)
   if (!inHost(anchorNode) || !inHost(focusNode)) return null
   const start = hostOffsetOf(host, anchorNode, anchorOffset)
-  const end = hostOffsetOf(host, focusNode, focusOffset)
+  const end = focusNode === anchorNode && focusOffset === anchorOffset
+    ? start : hostOffsetOf(host, focusNode, focusOffset)
   if (start < 0 || end < 0) return null
   return { start: Math.min(start, end), end: Math.max(start, end) }
 }

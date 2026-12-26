@@ -37,7 +37,8 @@ export interface BrowseState {
 export const RESET_BROWSE: BrowseState = { index: -1, saved: '', lastSet: null }
 
 /**
- * Step one position through the matches of a prefix search.
+ * Step to the nearest matching prompt. Start ↑ from the end of the list,
+ * then only scan the gap to the next match, without collecting other hits.
  * @param history - prompt history, oldest → newest.
  * @param state - the current browse session (must carry a prefix).
  * @param delta - -1 for older, +1 for newer.
@@ -49,10 +50,12 @@ export function stepPrefix(
   delta: -1 | 1,
 ): { state: BrowseState; text: string } | null {
   const prefix = state.prefix ?? ''
-  const matches = prefixMatches(history, prefix)
-  const position = matches.indexOf(state.index)
-  const next = position < 0 ? -1 : position + delta
-  if (next < 0 || next >= matches.length) return null
-  const index = matches[next] ?? 0
-  return { state: { ...state, index, lastSet: history[index] ?? '' }, text: history[index] ?? '' }
+  // A ring eviction can leave the cursor just past the end of the list.
+  if (state.index !== -1 && !history[state.index]?.startsWith(prefix)) return null
+  const from = state.index === -1 ? history.length : state.index
+  for (let index = from + delta; index >= 0 && index < history.length; index += delta) {
+    const text = history[index]
+    if (text?.startsWith(prefix)) return { state: { ...state, index, lastSet: text }, text }
+  }
+  return null
 }

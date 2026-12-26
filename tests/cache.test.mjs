@@ -26,6 +26,14 @@ test('the turn key isolates sessions, uses exact content on older hosts and igno
   assert.notEqual(predictionKey(base), predictionKey(identity({turns: base.turns.map(turn => ({ ...turn, role: 'user' }))})))
 })
 
+test('the session key contains a single lossless JSON encoding of quoted legacy turns', () => {
+  const sessionId = 'a"],["b'
+  const turns = [{ role: 'assistant', text: '"\n\\你好'.repeat(3000) }]
+  const key = predictionKey(identity({ sessionId, turns }))
+  assert.deepEqual(JSON.parse(key), [sessionId, [['assistant', turns[0].text]]])
+  assert.notEqual(key, predictionKey(identity({ sessionId: 'a', turns })))
+})
+
 test('identical new replies get separate turns while paging in older messages does not', () => {
   const last = { role: 'assistant', text: '已完成', replyId: '42' }
   const key = turns => predictionKey(identity({turns}))
@@ -57,13 +65,13 @@ test('cancellation and manual restart invalidate tickets even for identical inpu
 const ENV = '__dshNextPromptCacheTest'
 const mocks = {
   react: `export const useRef=(...a)=>globalThis.${ENV}.useRef(...a); export const useCallback=(...a)=>globalThis.${ENV}.useCallback(...a); export const useEffect=(...a)=>globalThis.${ENV}.useEffect(...a);`,
-  './editor.ts': `export const composerCard=()=>globalThis.${ENV}.host; export const editorHost=()=>globalThis.${ENV}.host; export const focusEditor=()=>globalThis.${ENV}.host.focus?.(); export const isEditorTarget=()=>true; export const setEditorCaret=()=>{};`,
+  './editor.ts': `export const composerCard=()=>globalThis.${ENV}.host; export const editorHost=()=>globalThis.${ENV}.host; export const focusEditor=host=>host.focus?.(); export const isEditorTarget=()=>true; export const setEditorCaret=()=>{};`,
   '../prompt.ts': `export const DEFAULT_PROMPT='Default prediction instruction';`,
   './predict.ts': `export const getActiveBridge=()=>globalThis.${ENV}.bridge; export const subscribeActiveBridge=f=>globalThis.${ENV}.subscribe('bridge',f);`,
   './tracePanel.ts': `export const setSessionId=()=>{}; export const refreshPanel=()=>{}; export const getRouteChoice=()=>globalThis.${ENV}.route; export const subscribeRouteChoice=f=>globalThis.${ENV}.subscribe('route',f);`,
   './prefs.ts': `export const learnPreferences=(...args)=>globalThis.${ENV}.learned.push(args); export const getPrefs=()=>globalThis.${ENV}.prefs; export const subscribePrefs=f=>globalThis.${ENV}.subscribe('prefs',f);`,
   './activity.ts': `export const setActivity=x=>{globalThis.${ENV}.activity=x};`,
-  './overlay.ts': `export const dialogOpen=()=>false; export const hideSuggestion=()=>{globalThis.${ENV}.ghost=null}; export const markAccepted=()=>{}; export const showPending=()=>{globalThis.${ENV}.ghost=null}; export const showSuggestion=text=>globalThis.${ENV}.show(text); export const suggestionVisible=()=>globalThis.${ENV}.ghost!==null;`,
+  './overlay.ts': `export const dialogOpen=()=>globalThis.${ENV}.dialogOpen(); export const hideSuggestion=()=>{globalThis.${ENV}.ghost=null}; export const markAccepted=()=>{}; export const showPending=()=>{globalThis.${ENV}.ghost=null}; export const showSuggestion=text=>globalThis.${ENV}.show(text); export const suggestionVisible=()=>globalThis.${ENV}.ghost!==null;`,
 }
 const loader = registerHooks({
   resolve(specifier, context, next) {
@@ -89,6 +97,7 @@ function environment() {
     prefs: { enabled: true, temperature: 0.5, promptOverride: '', metrics: false, saveContexts: false },
     ghost: null, activity: 'idle', calls: [], inserted: [], timers,
     metrics: [], learned: [], canPaint: true,
+    dialogOpen() { return false },
     show(text) { env.ghost = env.canPaint ? text : null; return env.canPaint },
     host: { addEventListener() {}, removeEventListener() {} },
     useRef(value) { const index = cursor++; return hooks[index] ??= { current: value } },
@@ -151,6 +160,96 @@ function environment() {
   env.input = { sessionId: 'session-a', pendingLearning: { current: undefined }, liveRef, draft: '', phase: 'plain', turnsLength: 2, turns: identity().turns, sessionRunning: false }
   return env
 }
+
+test('only dispatched predictions allocate a transport and count routes, once per snapshot', async t => {
+  const env = environment()
+  t.after(() => env.dispose())
+  const notes = []
+  env.bridge.note = text => notes.push(text)
+  env.prefs.metrics = true
+  const Controller = globalThis.AbortController
+  let controllers = 0
+  globalThis.AbortController = class extends Controller {
+    constructor() { super(); controllers++ }
+  }
+  t.after(() => { globalThis.AbortController = Controller })
+  let reads = 0
+  const turns = Array.from({ length: 10_000 }, (_, i) => ({
+    get role() { reads++; return i % 2 ? 'assistant' : 'user' },
+    text: String(i), replyId: String(i + 1),
+  }))
+  const input = { ...env.input, turns, turnsLength: turns.length, assistantShape: 'no route' }
+  const controls = env.render(input)
+  assert.equal(env.timers.size, 1)
+  assert.ok(reads < 10)
+  assert.equal(controllers, 0)
+  assert.deepEqual(notes, [])
+  env.render({ ...input, draft: '取消' })
+  env.flushTimers()
+  assert.equal(env.calls.length, 0)
+  assert.deepEqual(env.metrics.map(event => event.outcome), ['typing'])
+  env.render(input)
+  env.flushTimers()
+  assert.equal(controllers, 1)
+  assert.ok(reads >= turns.length && reads < turns.length + 20)
+  assert.deepEqual(notes, ['requesting (10000 turns, 5000 assistant, 0 routed, auto)', 'shape: no route'])
+  await env.resolve(0, { text: '确认' })
+  reads = 0
+  controls.requestNow()
+  assert.equal(controllers, 2)
+  assert.ok(reads < 10, 'manual refresh should reuse the same projection counts')
+  assert.match(notes.at(-2), /5000 assistant, 0 routed, manual/)
+})
+
+test('typing invalidates one pending attempt once, and draft focus avoids dialog scans', t => {
+  const env = environment()
+  t.after(() => env.dispose())
+  const listeners = {}
+  env.host.addEventListener = (name, fn) => { listeners[name] = fn }
+  env.prefs.metrics = true
+  const controls = env.render(env.input)
+  const cancel = t.mock.method(PredictionCache.prototype, 'cancel')
+  let dialogs = 0
+  env.dialogOpen = () => { dialogs++; return false }
+  listeners.paste()
+  for (let i = 1; i <= 100; i++) {
+    listeners.beforeinput()
+    listeners.input()
+    env.input.liveRef.current.draft = 'a'.repeat(i)
+    env.render({ ...env.input, draft: env.input.liveRef.current.draft })
+    listeners.focusin({ target: env.host })
+  }
+  assert.equal(cancel.mock.callCount(), 1)
+  assert.equal(dialogs, 0)
+  assert.equal(env.timers.size, 0)
+  assert.deepEqual(env.metrics.map(event => event.outcome), ['typing'])
+  env.dialogOpen = () => { dialogs++; return true }
+  controls.requestNow()
+  assert.equal(dialogs, 1, 'manual prediction still checks for dialogs over a draft')
+  assert.equal(env.calls.length, 0)
+  env.dialogOpen = () => false
+  controls.requestNow()
+  listeners.focusin({ target: env.host })
+  assert.equal(env.calls[0].signal.aborted, false, 'draft focus keeps a manual refresh alive')
+  env.dialogOpen = () => true
+  listeners.focusin({ target: env.host })
+  assert.equal(env.calls[0].signal.aborted, true, 'a modal can still cancel the active refresh')
+})
+
+test('acceptance reuses the resolved editor and still verifies overlay ownership', async () => {
+  const env = environment()
+  const controls = env.render(env.input)
+  env.flushTimers()
+  await env.resolve(0, { text: '确认一下。' })
+  const editor = env.host
+  let lookups = 0
+  Object.defineProperty(env, 'host', { get() { lookups++; return editor } })
+  assert.equal(controls.accept('Tab', {}), false)
+  assert.equal(controls.accept('Tab', editor), true)
+  assert.equal(lookups, 0)
+  assert.deepEqual(env.inserted, ['确认一下。'])
+  env.dispose()
+})
 
 test('unusual model choices reach the ghost and the accepted draft unchanged', async () => {
   for (const text of ['我先试试', '好的，谢谢。', '我重启了，还是不行。', '改成按 Tab 接受。']) {
@@ -691,6 +790,24 @@ test('attachment, pending and read-only gates are checked at send, return and ac
   assert.equal(controls.accept('ArrowRight'), false)
   assert.deepEqual(env.inserted, [])
   env.dispose()
+})
+
+test('a restored display keeps the original record id separate from this attempt only with consent', async () => {
+  for (const saveContexts of [true, false]) {
+    const env = environment()
+    env.changePrefs({ metrics: true, saveContexts })
+    const controls = env.render(env.input)
+    env.flushTimers()
+    await env.resolve(0, { text: '恢复的建议', usage: { cached: true }, sourceRecordId: 'original' })
+    assert.equal(controls.accept('Tab'), true)
+    const [attempt, display, accepted] = env.metrics
+    assert.notEqual(attempt.attemptId, 'original')
+    assert.equal(display.attemptId, attempt.attemptId)
+    assert.equal(display.sourceRecordId, saveContexts ? 'original' : undefined)
+    assert.equal(accepted.id, display.id)
+    assert.doesNotMatch(JSON.stringify(env.metrics), /恢复的建议|session-a/)
+    env.dispose()
+  }
 })
 
 test('full capture uses the dispatch-time attempt id and never copies text into decision metrics', async () => {

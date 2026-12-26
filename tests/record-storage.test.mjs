@@ -121,3 +121,30 @@ test('clear only removes managed files, including both legacy logs, and rejects 
   for (const file of logs) assert.equal(existsSync(file), false)
   for (const file of other) assert.equal(readFileSync(file, 'utf8'), 'keep')
 })
+
+test('adjacent context saves share one scan, then recheck externally changed files in the next burst', async t => {
+  const maxBytes = 3 * bytes(record('1'))
+  const { storage, contexts, records } = setup(t, { maxBytes })
+  const scan = t.mock.method(storage, 'contextFiles')
+  for (const id of ['1', '2', '3', '4']) storage.save(record(id))
+  const usage = await storage.usage()
+  assert.equal(scan.mock.callCount(), 2) // One per burst, plus the explicit usage read.
+  assert.equal(usage.contextBytes, maxBytes)
+  assert.deepEqual(records().map(r => r.attemptId), ['2', '3', '4'])
+  const latest = record('4', '字'.repeat(50))
+  writeFileSync(join(contexts, readdirSync(contexts).sort().at(-1)), JSON.stringify(latest))
+  storage.save(record('5'))
+  assert.equal((await storage.usage()).contextBytes, bytes(latest) + bytes(record('5')))
+  assert.deepEqual(records(), [latest, record('5')])
+})
+
+test('record limits include JSON escape bytes and accept the exact UTF-8 byte boundary', async t => {
+  const fit = record('a', '🍎\n"'.repeat(100))
+  const tooLarge = record('b', '\0'.repeat(180))
+  const { storage, records } = setup(t, { maxBytes: bytes(fit) })
+  assert.ok(bytes(tooLarge) > bytes(fit))
+  storage.save(fit)
+  storage.save(tooLarge)
+  assert.equal((await storage.usage()).contextBytes, bytes(fit))
+  assert.deepEqual(records(), [fit])
+})

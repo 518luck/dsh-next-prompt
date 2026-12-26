@@ -19,7 +19,7 @@
  *
  * @module dsh-next-prompt/client/nodes
  */
-import { buildPredictionContext, predictionText } from '../context.ts'
+import { predictionText } from '../context.ts'
 
 /** One role-tagged message ready for the wire. */
 export interface Turn {
@@ -54,10 +54,10 @@ interface ProviderMetadataLike {
 
 /** The node's ordering identity: anchorSeq (new), then seq (old), then data.seq. */
 export function nodeSeq(node: NodeLike): number {
-  for (const key of ['anchorSeq', 'seq'] as const) {
-    const value = node[key]
-    if (typeof value === 'number' && Number.isFinite(value)) return value
-  }
+  const anchor = node.anchorSeq
+  if (typeof anchor === 'number' && Number.isFinite(anchor)) return anchor
+  const seq = node.seq
+  if (typeof seq === 'number' && Number.isFinite(seq)) return seq
   const data = node.data as { seq?: unknown } | undefined
   return typeof data?.seq === 'number' && Number.isFinite(data.seq) ? data.seq : 0
 }
@@ -74,10 +74,14 @@ export function lastUserSeq(nodes: readonly unknown[]): number | undefined {
 /** The node's content blocks across generations (data.blocks / data.content / content). */
 function blocksOf(node: NodeLike): readonly unknown[] {
   const data = node.data as { blocks?: unknown; content?: unknown } | undefined
-  for (const candidate of [data?.blocks, data?.content, node.blocks, node.content]) {
-    if (Array.isArray(candidate)) return candidate
-  }
-  return []
+  const dataBlocks = data?.blocks
+  if (Array.isArray(dataBlocks)) return dataBlocks
+  const dataContent = data?.content
+  if (Array.isArray(dataContent)) return dataContent
+  const blocks = node.blocks
+  if (Array.isArray(blocks)) return blocks
+  const content = node.content
+  return Array.isArray(content) ? content : []
 }
 
 /**
@@ -99,17 +103,14 @@ function isAssistantKind(kind: unknown): boolean {
 }
 
 /** The provider/model that produced an assistant node, when recorded. */
-function routeOf(node: NodeLike): { provider?: string; model?: string } {
+function routeOf(node: NodeLike): ProviderMetadataLike | undefined {
   const data = node.data as {
     providerMetadata?: ProviderMetadataLike
     finalNode?: { providerMetadata?: ProviderMetadataLike }
   } | undefined
-  const meta = (node.providerMetadata as ProviderMetadataLike | undefined)
+  return (node.providerMetadata as ProviderMetadataLike | undefined)
     ?? data?.providerMetadata
     ?? data?.finalNode?.providerMetadata
-  const provider = typeof meta?.provider === 'string' ? meta.provider : undefined
-  const model = typeof meta?.model === 'string' ? meta.model : undefined
-  return { ...(provider === undefined ? {} : { provider }), ...(model === undefined ? {} : { model }) }
 }
 
 /**
@@ -127,7 +128,13 @@ export function toTurn(node: unknown): Turn | null {
   if (isAssistantKind(kind)) {
     const seq = nodeSeq(n)
     const replyId = seq ? String(seq) : typeof n.key === 'string' ? n.key : undefined
-    return { role: 'assistant', text, ...routeOf(n), ...(replyId ? { replyId } : {}) }
+    const { provider, model } = routeOf(n) ?? {}
+    return {
+      role: 'assistant', text,
+      ...(typeof provider === 'string' && { provider }),
+      ...(typeof model === 'string' && { model }),
+      ...(replyId && { replyId }),
+    }
   }
   return { role: 'user', text }
 }
@@ -172,7 +179,9 @@ export function buildTurns(nodes: readonly unknown[]): readonly Turn[] {
     const turn = toTurn(node)
     if (turn !== null) all.push(turn)
   }
-  return buildPredictionContext(all)
+  // toTurn already rejects empty text after predictionText's trim. Filtering
+  // the entire projection again would just allocate a second identical list.
+  return all
 }
 
 /**

@@ -7,6 +7,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { UserConfig } from 'tsdown'
+import { compileConfig } from './src/configSchema.ts'
 
 /** Package version, stamped into the client bundle. */
 const VERSION = (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version
@@ -29,13 +30,14 @@ const EXTERNALS = [
 
 const NODE_ENV = 'production'
 
-// The client has no filesystem. Stamp the same YAML into both bundles.
+// Validate before shipping. Neither runtime has to parse the built-in file.
+const { settings, preview } = compileConfig(readFileSync(new URL('./dsh-next-prompt.yaml', import.meta.url), 'utf8'))
 const inlineConfig = {
   name: 'next-prompt-config',
   load(id: string) {
-    if (!/\/configSource\.[jt]s$/.test(id)) return null
-    const source = readFileSync(new URL('./dsh-next-prompt.yaml', import.meta.url), 'utf8')
-    return 'export const CONFIG_SOURCE = ' + JSON.stringify(source)
+    if (!/\/configDefaults\.[jt]s$/.test(id)) return null
+    return `export const DEFAULT_SETTINGS = ${JSON.stringify(settings)}
+            export const PREVIEW = ${JSON.stringify(preview)}`
   },
 }
 
@@ -62,10 +64,14 @@ export default [
     platform: 'browser',
     // DSH's module table has no node:buffer or process shims.
     alias: { yaml: fileURLToPath(new URL('./browser/index.js', import.meta.resolve('yaml/package.json'))) },
+    // Shared modules export host-only parsers. Drop YAML's unused browser entry,
+    // including its top-level schema initialization, when no parser is called.
+    treeshake: { moduleSideEffects: id => !id.includes('/yaml/browser/') },
+    minify: true,
     dts: false,
     sourcemap: true,
     clean: false,
-    deps: { neverBundle: EXTERNALS, onlyBundle: ['yaml'] },
+    deps: { neverBundle: EXTERNALS },
     define: {
       __NP_VERSION__: JSON.stringify(VERSION),
       'process.env.NODE_ENV': JSON.stringify(NODE_ENV),

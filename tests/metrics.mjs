@@ -128,7 +128,9 @@ if (exportIndex !== -1) {
         write(event, event.context, event.candidate)
         continue
       }
-      const id = displayIndex.get(event.id)?.attemptId
+      // Fresh predictions and older displays use their own attempt as the record id.
+      const display = displayIndex.get(event.id)
+      const id = display?.sourceRecordId ?? display?.attemptId
       if (!id) continue
       if (!pairs.has(id)) pairs.set(id, [])
       pairs.get(id).push(event)

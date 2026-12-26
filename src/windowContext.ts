@@ -1,4 +1,5 @@
 /** Model-window accounting and prediction-only compaction; never edits a session. */
+import { Buffer } from 'node:buffer'
 import { buildMessage, buildTranscript, type HistoryEntry } from './prompt.ts'
 
 export type RequestMeter = (system: string, message: string) => number
@@ -8,24 +9,28 @@ export interface MessageMeter {
 
 /** Use Harness's meter on the actual request envelope, including the prompt. */
 export function requestMeter(meter?: MessageMeter): RequestMeter {
-  const encoder = new TextEncoder()
+  // One request probes many user fragments against the same system prompt.
+  let lastSystem: string | undefined
+  let systemTokens = 0
   return (system, message) => {
     if (meter !== undefined) {
       try {
-        const total = meter.estimateMessage({ role: 'system', content: [{ type: 'text', text: system }] })
-          + meter.estimateMessage({ role: 'user', content: [{ type: 'text', text: message }] })
+        if (lastSystem !== system) {
+          systemTokens = meter.estimateMessage({ role: 'system', content: [{ type: 'text', text: system }] })
+          lastSystem = Number.isFinite(systemTokens) && systemTokens > 0 ? system : undefined
+        }
+        const total = systemTokens + meter.estimateMessage({ role: 'user', content: [{ type: 'text', text: message }] })
         if (Number.isFinite(total) && total > 0) return Math.ceil(total)
       } catch { /* An older/missing meter falls back to an explicitly estimated price. */ }
     }
     // This is an estimate, not a model tokenizer or a second context ceiling.
-    return Math.ceil((encoder.encode(system).length + encoder.encode(message).length) / 3) + 16
+    return Math.ceil((Buffer.byteLength(system) + Buffer.byteLength(message)) / 3) + 16
   }
 }
 
 /** A provider-confirmed overflow can reveal an optimistic heuristic estimate. */
 export function conservativeRequestMeter(previous: RequestMeter): RequestMeter {
-  const encoder = new TextEncoder()
-  return (system, message) => Math.max(previous(system, message), encoder.encode(system).length + encoder.encode(message).length + 16)
+  return (system, message) => Math.max(previous(system, message), Buffer.byteLength(system) + Buffer.byteLength(message) + 16)
 }
 
 export class ContextWindowExceeded extends Error {}
@@ -106,6 +111,8 @@ interface WindowOptions {
 
 export interface PreparedContext {
   readonly entries: readonly HistoryEntry[]
+  /** Send the exact text we priced, without rendering the transcript twice. */
+  readonly message: string
   readonly inputTokens: number
   readonly compacted: boolean
 }
@@ -123,10 +130,11 @@ const summaryMessage = (previous: string, fragment: string): string =>
 export async function prepareWindowContext(history: readonly HistoryEntry[], options: WindowOptions): Promise<PreparedContext> {
   const { system, measure, signal, contextWindow: window } = options
   const render = (entries: readonly HistoryEntry[]): string => buildMessage(entries, options.correction)
-  const inputTokens = measure(system, render(history))
+  const fullMessage = render(history)
+  const inputTokens = measure(system, fullMessage)
   if (window === undefined || !Number.isFinite(window) || window <= 0
     || inputTokens + options.outputTokens <= window) {
-    return { entries: history, inputTokens, compacted: false }
+    return { entries: history, message: fullMessage, inputTokens, compacted: false }
   }
   const checkCancelled = (): void => {
     if (signal.aborted) throw new Error('prediction cancelled during context preparation')
@@ -141,10 +149,11 @@ export async function prepareWindowContext(history: readonly HistoryEntry[], opt
     // Exhaust the space genuinely available after compression before asking
     // the model to merge anything else. Reprice every correction and append.
     const entries = [checkpoint(reuse.text), ...history.slice(reuse.covered)]
-    const price = measure(system, render(entries))
+    const message = render(entries)
+    const price = measure(system, message)
     if (price + options.outputTokens <= window) {
       options.trace(`reused checkpoint for ${reuse.covered} unchanged earlier messages`)
-      return { entries, inputTokens: price, compacted: true }
+      return { entries, message, inputTokens: price, compacted: true }
     }
   }
   const empty = checkpoint('')
@@ -179,6 +188,7 @@ export async function prepareWindowContext(history: readonly HistoryEntry[], opt
   const source = buildTranscript(prefix)
   let consumed = saved?.consumed ?? 0
   let summary = saved?.text ?? ''
+  let previousSize = 0
   let covered = 0
   let coveredChars = 0
   if (saved) options.trace(`continuing from checkpoint after ${consumed} earlier characters`)
@@ -186,12 +196,21 @@ export async function prepareWindowContext(history: readonly HistoryEntry[], opt
   while (consumed < source.length) {
     checkCancelled()
     let low = consumed
-    let high = source.length
-    // Find a chunk by its request price. Splitting transfers every character;
-    // it does not omit the middle or clip a message to an arbitrary length.
+    // Start near the last measured boundary, not halfway through every
+    // remaining transcript. Only the meter sets the actual chunk size.
+    let high = Math.min(source.length, consumed + (previousSize || Math.floor(window)))
+    const chunkFits = (end: number): boolean =>
+      measure(SUMMARY_SYSTEM, summaryMessage(summary, source.slice(consumed, end))) + summaryTokens <= window
+    while (chunkFits(high)) {
+      low = high
+      if (low === source.length) break
+      // Similar fragments often fill exactly the same space.
+      high = low - consumed === previousSize ? low + 1 : Math.min(source.length, consumed + 2 * (low - consumed))
+    }
+    if (low < high) high--
     while (low < high) {
       const middle = Math.ceil((low + high) / 2)
-      if (measure(SUMMARY_SYSTEM, summaryMessage(summary, source.slice(consumed, middle))) + summaryTokens <= window) low = middle
+      if (chunkFits(middle)) low = middle
       else high = middle - 1
     }
     if (low < source.length && low > consumed && /[\uD800-\uDBFF]/u.test(source[low - 1] ?? '')) low -= 1
@@ -204,6 +223,7 @@ export async function prepareWindowContext(history: readonly HistoryEntry[], opt
       throw new Error('context checkpoint left no room for the next fragment; original history retained')
     }
     summary = next
+    previousSize = low - consumed
     consumed = low
     if (consumed < source.length) {
       // A chunk can stop mid-message. An edit in a later message should
@@ -219,10 +239,11 @@ export async function prepareWindowContext(history: readonly HistoryEntry[], opt
     options.trace(`prediction-only checkpoint: processed ${consumed}/${source.length} earlier characters`)
   }
   const entries = [checkpoint(summary), ...history.slice(start)]
-  const preparedTokens = measure(system, render(entries))
+  const message = render(entries)
+  const preparedTokens = measure(system, message)
   if (preparedTokens + options.outputTokens > window) {
     throw new Error('context checkpoint did not fit the model window; no intent was silently truncated')
   }
   options.cache.set(key, { prefix, covered: prefix.length, consumed, text: summary, complete: true })
-  return { entries, inputTokens: preparedTokens, compacted: true }
+  return { entries, message, inputTokens: preparedTokens, compacted: true }
 }

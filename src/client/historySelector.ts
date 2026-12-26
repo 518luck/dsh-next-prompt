@@ -28,21 +28,24 @@ export function createHistoryReader() {
   return function read(snapshot: HistorySnapshot): readonly PromptMessage[] {
     const keys = snapshot.order
     const nodes = snapshot.nodes as { get?(key: string): unknown } | null | undefined
-    let next: PromptMessage[]
+    let next: PromptMessage[] | undefined
     if (!Array.isArray(snapshot.legacy?.nodes) && Array.isArray(keys) && typeof nodes?.get === 'function') {
       if (nodes === store && keys === order) return prompts
       const offset = nodes === store && order && order.length < keys.length
         && order.every((key, i) => key === keys[i]) ? order.length : 0
-      next = offset ? prompts.slice() : []
+      // Most new keys describe assistant or tool activity. Keep the prompt
+      // projection untouched until an actual submission arrives.
+      if (!offset) next = []
       let complete = true
       for (let i = offset; i < keys.length; i++) {
         const node = nodes.get(keys[i])
         if (node == null) complete = false
         const message = submission(node)
-        if (message) next.push(message)
+        if (message) (next ??= prompts.slice()).push(message)
       }
       order = complete ? keys : undefined
       store = nodes
+      if (!next) return prompts
     } else {
       order = undefined
       store = undefined

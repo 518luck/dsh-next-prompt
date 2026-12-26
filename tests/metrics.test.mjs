@@ -167,6 +167,33 @@ test('explicit metrics export links full saved inputs to decisions, skipping evi
   assert.equal(rows[1].shape, 'question')
 })
 
+test('a cached display exports its decision against the original record without merging attempts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cached-pairs-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const storage = new RecordStorage(join(dir, 'dsh-next-prompt'))
+  storage.save({ ts: Date.now(), attemptId: 'original', candidate: '先检查一下', request: {
+    system: '提示词', model: 'local', messages: [{ role: 'user', content: [{ type: 'text', text: '原始上下文' }] }],
+  } })
+  for (const attemptId of ['original', 'reopened']) {
+    const cached = attemptId === 'reopened'
+    storage.metric(metricLine({ kind: 'attempt', attemptId, outcome: 'ready', usage: { cached } }))
+    storage.metric(metricLine({ kind: 'shown', attemptId, id: 'shown-' + attemptId,
+      ...(cached && { sourceRecordId: 'original' }) }))
+  }
+  storage.metric(metricLine({ kind: 'accepted', id: 'shown-reopened', key: 'Tab' }))
+  assert.equal((await storage.usage()).contextCount, 1)
+  const out = join(dir, 'pairs.jsonl')
+  const report = execFileSync(process.execPath, ['tests/metrics.mjs', '--export', out],
+    { env: { ...process.env, DSH_HOME: dir }, encoding: 'utf8' })
+  assert.match(report, /可预测机会 2  展示 2  插入 1/)
+  assert.match(report, /缓存命中 1/)
+  assert.match(report, /已导出 1 条/)
+  const row = JSON.parse(readFileSync(out, 'utf8'))
+  assert.equal(row.context, '原始上下文')
+  assert.equal(row.chosen, '先检查一下')
+  assert.equal(row.decision, 'accepted')
+})
+
 test('local report deduplicates display decisions, separates older logs and counts observed sends', t => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-metrics-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

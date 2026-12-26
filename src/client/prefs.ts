@@ -26,6 +26,8 @@ export interface PluginPrefs {
    * an untouched profile still receives prompt updates from the plugin.
    */
   promptOverride: string
+  /** Read-only local backup of an incompatible pre-YAML prompt. */
+  legacyPrompt: string
   /** Optional imported wording. Learned values remain in the host's storageDomain. */
   preferenceHints: PreferenceHints | null
   /** Local counters contain no message text by default. */
@@ -43,7 +45,7 @@ export interface PluginPrefs {
 
 const STORAGE_KEY = 'dsh-next-prompt.prefs'
 /** Stored shape version. */
-const STORE_VERSION = 5
+const STORE_VERSION = 6
 const DEFAULTS: PluginPrefs = {
   enabled: true,
   // The accept hint is opt-in: the ghost should read as the composer's own
@@ -51,6 +53,7 @@ const DEFAULTS: PluginPrefs = {
   showHint: false,
   temperature: DEFAULT_SETTINGS.temperature,
   promptOverride: '',
+  legacyPrompt: '',
   preferenceHints: null,
   // On by default because it is the only real signal this feature can be
   // judged by; it stays on this machine.
@@ -63,7 +66,8 @@ const DEFAULTS: PluginPrefs = {
 }
 
 /** Current prefs; replaced on every setPref (stable snapshot identity). */
-let prefs: PluginPrefs = load()
+let persisted = readStorage()
+let prefs: PluginPrefs = load(persisted)
 const listeners = new Set<() => void>()
 
 /** Normalize one stored boolean. */
@@ -77,18 +81,42 @@ function num(value: unknown, fallback: number): number {
   return Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : fallback
 }
 
+/** The v3 editor used JSON. Versions 4 and 5 could also copy that template forward. */
+function loadPrompt(version: unknown, data: Record<string, unknown>) {
+  const prompt = typeof data.promptOverride === 'string' ? data.promptOverride : ''
+  const backup = typeof data.legacyPrompt === 'string' ? data.legacyPrompt : ''
+  const oldFormat = (typeof version !== 'number' || version < STORE_VERSION) && (
+    prompt.includes('OUTPUT STRICT JSON ONLY')
+    || (prompt.includes('"candidates"') && prompt.includes('"selected"')))
+  if (prompt && !oldFormat) return { promptOverride: prompt, legacyPrompt: backup }
+
+  // Recover only the separate instruction the old migration appended. Keep
+  // arbitrary edits available locally without sending the old output contract.
+  const marker = '\n\nAdditional instruction from the user:\n'
+  const extra = prompt.includes(marker) ? prompt.slice(prompt.indexOf(marker) + marker.length).trim()
+    : typeof data.promptExtra === 'string' ? data.promptExtra.trim() : ''
+  return {
+    promptOverride: extra ? `${DEFAULT_SETTINGS.prompt.trim()}\n\n${extra}` : '',
+    legacyPrompt: prompt || backup,
+  }
+}
+
+function readStorage(): string | null | undefined {
+  try { return window.localStorage.getItem(STORAGE_KEY) }
+  catch { return undefined }
+}
+
 /** Read the stored prefs, falling back to defaults on any problem. */
-function load(): PluginPrefs {
+function load(raw: string | null | undefined): PluginPrefs {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
-    if (raw === null) return { ...DEFAULTS }
+    if (raw == null) return { ...DEFAULTS }
     const parsed = JSON.parse(raw) as { version?: unknown; data?: Record<string, unknown> }
     const data = parsed?.data ?? {}
     return {
       enabled: bool(data.enabled, DEFAULTS.enabled),
       showHint: bool(data.showHint, DEFAULTS.showHint),
       temperature: num(data.temperature, DEFAULTS.temperature),
-      promptOverride: typeof data.promptOverride === 'string' ? data.promptOverride : '',
+      ...loadPrompt(parsed?.version, data),
       preferenceHints: hintOverride(data.preferenceHints),
       metrics: bool(data.metrics, DEFAULTS.metrics),
       // Consent for the old decision excerpts does not cover full prediction records.
@@ -103,11 +131,26 @@ function load(): PluginPrefs {
   }
 }
 
+/** Merge only browser-owned fields. The host stream owns learning state. */
+function syncStorage(): boolean {
+  const raw = readStorage()
+  if (raw === undefined || raw === persisted) return false
+  persisted = raw
+  prefs = { ...load(raw), personalize: prefs.personalize, learningStatus: prefs.learningStatus }
+  return true
+}
+
+function onStorage(event: StorageEvent): void {
+  if ((event.key === STORAGE_KEY || event.key === null) && syncStorage()) notify()
+}
+
 /** Persist the current prefs. */
 function save(): void {
   try {
     const { personalize: _enabled, learningStatus: _status, ...data } = prefs
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: STORE_VERSION, data }))
+    const raw = JSON.stringify({ version: STORE_VERSION, data })
+    window.localStorage.setItem(STORAGE_KEY, raw)
+    persisted = raw
   } catch {
     // Storage unavailable: settings live for this page only.
   }
@@ -119,10 +162,15 @@ export function getPrefs(): PluginPrefs {
 }
 
 /** The learning switch changes only after the host confirms persistence. */
-export function setPref<K extends Exclude<keyof PluginPrefs, 'learningStatus'>>(key: K, value: PluginPrefs[K]): void {
-  if (prefs[key] === value) return
+export function setPref<K extends Exclude<keyof PluginPrefs, 'learningStatus' | 'legacyPrompt'>>(key: K, value: PluginPrefs[K]): void {
   if (key === 'personalize') {
-    sendLearning({ kind: 'enable', enabled: value === true })
+    if (prefs[key] !== value) sendLearning({ kind: 'enable', enabled: value === true })
+    return
+  }
+  // A sibling window may have revoked capture before its storage event arrives.
+  const changed = syncStorage()
+  if (prefs[key] === value) {
+    if (changed) notify()
     return
   }
   prefs = { ...prefs, [key]: value }
@@ -147,9 +195,14 @@ function notify(): void {
  * @returns the unsubscribe disposer.
  */
 export function subscribePrefs(listener: () => void): () => void {
+  if (!listeners.size && typeof window !== 'undefined') {
+    window.addEventListener?.('storage', onStorage)
+    syncStorage()
+  }
   listeners.add(listener)
   return () => {
     listeners.delete(listener)
+    if (!listeners.size && typeof window !== 'undefined') window.removeEventListener?.('storage', onStorage)
   }
 }
 

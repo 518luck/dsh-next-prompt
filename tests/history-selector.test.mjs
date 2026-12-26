@@ -19,6 +19,19 @@ test('200 streaming frames do not walk existing history; appends read only new k
   assert.equal(initial.length, 400)
 })
 
+test('assistant and tool appends do not copy or compare the existing user projection', () => {
+  const read = createHistoryReader()
+  const nodes = new Map([['u', prompt(1)], ['a', prompt(2, 'assistant')], ['t', prompt(3, 'tool')], ['v', prompt(4)]])
+  const initial = read({ order: ['u'], nodes })
+  let reads = 0
+  const entry = initial[0]
+  Object.defineProperty(initial, 0, { get() { reads++; return entry } })
+  assert.equal(read({ order: ['u', 'a', 't'], nodes }), initial)
+  assert.equal(reads, 0)
+  assert.deepEqual(read({ order: ['u', 'a', 't', 'v'], nodes }), [entry, { seq: 4, text: '4' }])
+  assert.equal(initial.length, 1)
+})
+
 test('sliding windows, backfill, legacy arrays and incomplete snapshots retain true user inputs', () => {
   const read = createHistoryReader()
   const order = ['a', 'b']

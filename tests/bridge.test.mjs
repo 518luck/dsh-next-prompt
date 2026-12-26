@@ -181,3 +181,63 @@ test('cancelling a compact request prevents the fallback RPC', async () => {
   await bridge.predict({ sessionId: 'a', mode: 'auto', turns: [{ role: 'user', text: '私有内容' }] }, c.signal)
   assert.equal(calls, 1)
 })
+
+test('cached predictions keep a valid source record ID only for opted-in callers', async () => {
+  const bridge = make({ predict: async () => ({ ok: true, value: {
+    text: '采纳缓存建议', sourceRecordId: 'first-capture', usage: { cached: true },
+  } }) })
+  const request = { turns: [], mode: 'auto', sessionId: 'a' }
+  assert.equal((await bridge.predict({ ...request, captureId: 'another-id' })).sourceRecordId, 'first-capture')
+  assert.equal((await bridge.predict(request)).sourceRecordId, undefined)
+  const invalid = make({ predict: async () => ({ text: 'ok', sourceRecordId: 'not a record ID' }) })
+  assert.equal((await invalid.predict({ ...request, captureId: 'another-id' })).sourceRecordId, undefined)
+})
+
+test('an open status stream reads subsequent frames directly and remains cancellable', async () => {
+  let reads = 0
+  const bridge = make({ observe() {
+    return {
+      [Symbol.asyncIterator]() { return this },
+      next() {
+        reads++
+        if (reads > 2) return new Promise(() => {})
+        return Promise.resolve({ done: false, value: { ok: true, value: { output: String(reads) } } })
+      },
+    }
+  } })
+  const controller = new AbortController()
+  const stream = bridge.observe(controller.signal)[Symbol.asyncIterator]()
+  assert.equal((await stream.next()).value.output, '1')
+  const second = stream.next()
+  assert.equal(reads, 2)
+  assert.equal((await second).value.output, '2')
+  const blocked = stream.next()
+  controller.abort()
+  assert.equal((await blocked).done, true)
+  assert.equal((await stream.next()).done, true)
+  assert.equal(reads, 3)
+})
+
+test('status frames reuse the stream cancellation handler and close releases all pending reads', async t => {
+  let registrations
+  let reads = 0
+  const late = Promise.withResolvers()
+  const bridge = make({ observe(signal) {
+    registrations = t.mock.method(signal, 'addEventListener')
+    return {
+      [Symbol.asyncIterator]() { return this },
+      next() {
+        if (++reads > 1000) return late.promise
+        return Promise.resolve({ done: false, value: { output: String(reads) } })
+      },
+    }
+  } })
+  const stream = bridge.observe()[Symbol.asyncIterator]()
+  for (let i = 1; i <= 1000; i++) assert.equal((await stream.next()).value.output, String(i))
+  assert.equal(registrations.mock.callCount(), 0)
+  const pending = [stream.next(), stream.next()]
+  await stream.return()
+  assert.deepEqual((await Promise.all(pending)).map(result => result.done), [true, true])
+  late.resolve({ done: false, value: { output: '迟到的结果' } })
+  assert.equal((await stream.next()).done, true)
+})

@@ -9,12 +9,13 @@
  */
 import { DEFAULT_SETTINGS, settingsYaml } from '../config.ts'
 import type { StorageTarget, StorageUsage } from '../recordTypes.ts'
-import { DEFAULT_PROMPT, LEARNABLE_INTENTS, SHAPE_LABELS as SHAPES, INTENT_LABELS as INTENTS } from '../prompt.ts'
-import { REPLY_KINDS, type ReplyKind } from './learning.ts'
+import { DEFAULT_PROMPT, SHAPE_LABELS as SHAPES, INTENT_LABELS as INTENTS } from '../prompt.ts'
+import type { ReplyKind } from './learning.ts'
 import { T } from './i18n.ts'
 import { getPrefs, learningSummary, setPref } from './prefs.ts'
 import { panelIcon } from './panelIcons.ts'
-import { effortLabel, traceRows } from './traceRows.ts'
+import { describeHelp, helpText, mountSettingsHelp } from './settingsHelp.ts'
+import { effortLabel, sameEvents, traceRows } from './traceRows.ts'
 import { modelId, modelOptions, type RoutePickers } from './routePickers.ts'
 import { getActiveBridge, type ModelChoice, type PredictStatus } from './predict.ts'
 import {
@@ -51,12 +52,15 @@ function action(name: string, label: string, onClick: () => void): HTMLButtonEle
   return button
 }
 
-/** Keep a control and its explanation together, including when the row wraps. */
-function parameter(label: string, help: string, control: HTMLElement): HTMLElement {
-  const row = element('div', 'row')
-  const copy = element('div', 'parameter-copy')
-  copy.append(element('span', 'row-name', label), element('p', 'note', help))
-  row.append(copy, control)
+function settingLabel(tag: 'h3' | 'span' | 'strong', name: string, label: string, help: string): HTMLElement {
+  const title = element(tag, name)
+  title.appendChild(helpText(label, help))
+  return title
+}
+
+function predictionRow(label: string, help: string, control: HTMLElement, kind = 'row'): HTMLElement {
+  const row = element('div', kind)
+  row.append(settingLabel('span', 'row-name', label, help), control)
   return row
 }
 
@@ -287,7 +291,7 @@ function createSettings(host: HTMLElement, configHost: HTMLElement, renderContro
   modelInfo.append(modelName, provider)
   const modelHost = element('div', 'picker')
   modelRow.append(modelInfo, modelHost)
-  modelGroup.append(element('h3', 'section-title', '预测模型'), modelRow)
+  modelGroup.append(settingLabel('h3', 'section-title', '预测模型', T('settings.model.note')), modelRow)
 
   const generationGroup = element('section', 'generation-group')
   const parameters = element('div', 'parameters')
@@ -305,15 +309,15 @@ function createSettings(host: HTMLElement, configHost: HTMLElement, renderContro
   temperature.addEventListener('input', () => text(readout, temperature.value))
   temperature.addEventListener('change', () => setPref('temperature', Number(temperature.value)))
   parameters.append(
-    parameter('推理强度', '强度越高，模型通常会花更多时间思考。', effortHost),
-    parameter('温度', '调低后建议更稳定，调高后措辞更多样。', slider),
+    predictionRow('推理强度', T('settings.effort.note'), effortHost),
+    predictionRow('温度', T('settings.temperature.note'), slider),
   )
-  generationGroup.append(element('h3', 'section-title', '生成参数'), parameters)
+  generationGroup.append(settingLabel('h3', 'section-title', '生成参数', T('settings.generation.note')), parameters)
 
   const advanced = element('details', 'advanced')
   const summary = document.createElement('summary')
   const promptState = element('span', 'prompt-state')
-  summary.append(element('h3', 'section-title', '系统提示词'), promptState)
+  summary.append(settingLabel('h3', 'section-title', '系统提示词', T('settings.prompt.note')), promptState)
 
   const promptArea = document.createElement('textarea')
   promptArea.className = 'dsh-np-prompt'
@@ -323,8 +327,10 @@ function createSettings(host: HTMLElement, configHost: HTMLElement, renderContro
   let storedPrompt = getPrefs().promptOverride
   promptArea.value = storedPrompt === '' ? DEFAULT_PROMPT : storedPrompt
   promptArea.addEventListener('blur', () => {
-    savePrompt(promptArea.value)
-    if (!getPrefs().promptOverride) promptArea.value = DEFAULT_PROMPT
+    // An unchanged focused editor must not undo edits from another window.
+    if (promptArea.value !== (storedPrompt || DEFAULT_PROMPT)) savePrompt(promptArea.value)
+    storedPrompt = getPrefs().promptOverride
+    promptArea.value = storedPrompt || DEFAULT_PROMPT
   })
   const promptBlock = element('div', 'prompt-block')
   const promptHead = element('div', 'prompt-head')
@@ -332,9 +338,10 @@ function createSettings(host: HTMLElement, configHost: HTMLElement, renderContro
     promptArea.value = DEFAULT_PROMPT
     setPref('promptOverride', '')
   })
-  promptHead.append(element('p', 'note', '自动预测和手动刷新共用这份提示词。离开输入框后保存。'), promptReset)
-  const promptNote = element('p', 'note', 'YAML 中的 previous 标注你刚发送的消息，next.text 是下一句建议。')
-  promptBlock.append(promptHead, promptArea, promptNote)
+  promptHead.appendChild(promptReset)
+  const backup = detailsBlock('')
+  backup.title.appendChild(helpText('查看旧版提示词备份（仅本机）', T('settings.backup.note')))
+  promptBlock.append(promptHead, promptArea, backup.el)
   advanced.append(summary, promptBlock)
   host.append(modelGroup, generationGroup, advanced)
   let previous: { choices: readonly ModelChoice[]; key: string; controls: PredictionControls } | undefined
@@ -386,7 +393,10 @@ function createSettings(host: HTMLElement, configHost: HTMLElement, renderContro
       storedPrompt = prefs.promptOverride
       promptArea.value = storedPrompt === '' ? DEFAULT_PROMPT : storedPrompt
     }
-    text(promptState, prefs.promptOverride ? '已自定义' : '使用默认')
+    text(backup.content, prefs.legacyPrompt)
+    display(backup.el, Boolean(prefs.legacyPrompt))
+    const promptLabel = prefs.promptOverride ? '已自定义' : '使用默认'
+    text(promptState, prefs.legacyPrompt ? promptLabel + ' · 有旧版备份' : promptLabel)
     // Prefer the host's display names. A provider or model ID can itself contain slashes.
     text(modelName, choice?.modelLabel || activeModel || '暂未获取会话模型')
     text(providerName, choice?.providerLabel || activeProvider)
@@ -395,31 +405,28 @@ function createSettings(host: HTMLElement, configHost: HTMLElement, renderContro
   }
 }
 
+function inputGroup(host: HTMLElement, name: string, label: string, help: string): HTMLElement {
+  const section = element('section', name)
+  const options = element('div', 'input-options')
+  section.append(settingLabel('h3', 'section-title', label, help), options)
+  host.appendChild(section)
+  return options
+}
+
 function createAssistance(host: HTMLElement): () => void {
-  const assistance = element('section', 'assistance')
+  const assistance = inputGroup(host, 'assistance', '输入辅助', T('settings.assistance.note'))
+  const modifier = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform) ? '⌘' : 'Ctrl'
   const helpers = ([
     ['showHint', '显示按键提示', 'hint'],
     ['promptHistory', '方向键召回历史', 'history'],
     ['globalHistory', '跨会话历史记忆', 'globalHistory'],
   ] as const).map(([key, label, note]) => {
-    const help = T(`settings.${note}.note`)
+    const help = T(`settings.${note}.note`).replace('Ctrl/Cmd', modifier)
     const { line, button } = switchRow(label, help, 'helper-switch', () => setPref(key, !getPrefs()[key]))
     assistance.appendChild(line)
-    return () => updateSwitch(button, getPrefs()[key], '', help)
+    return () => updateSwitch(button, getPrefs()[key], '', label)
   })
-  const shortcuts = element('div', 'shortcuts')
-  const mac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform)
-  for (const [key, label] of [['Tab', '采纳'], ['Esc', '忽略'], [mac ? '⌘ ⇧ Space' : 'Ctrl ⇧ Space', '重新预测']] as const) {
-    const pair = element('span', 'shortcut')
-    pair.append(element('kbd', 'key', key), element('span', 'shortcut-label', label))
-    shortcuts.appendChild(pair)
-  }
-  shortcuts.title = '输入框为空时可按 → 或 Tab 采纳。有草稿时，重新预测只更新面板中的建议。'
-  host.append(assistance, shortcuts)
-  return () => {
-    for (const sync of helpers) sync()
-    display(shortcuts, getPrefs().enabled)
-  }
+  return () => { for (const sync of helpers) sync() }
 }
 
 /** Keep existing log rows and append only genuinely new events. */
@@ -438,22 +445,29 @@ function createTrace(host: HTMLElement): (status: PredictStatus | null) => void 
   host.append(unavailable, head, failure)
   const details = createRunDetails(host)
   const rows: Array<{ el: HTMLElement; time: HTMLElement; body: HTMLElement; count?: HTMLElement }> = []
+  let previous: { events: PredictStatus['events']; chinese: boolean } | undefined
   return (status) => {
     display(unavailable, status === null)
     display(head, status !== null)
     details(status)
-    const chinese = T('trace.locale') !== 'en'
-    const events = traceRows(status?.events ?? [], chinese)
-    while (rows.length > events.length) rows.pop()?.el.remove()
     display(failure, Boolean(status?.error))
-    if (status === null) return
-    const checksOnly = !status.startedAt && !status.usage && !status.output && events.length > 0
+    if (status === null) {
+      previous = undefined
+      while (rows.length) rows.pop()?.el.remove()
+      return
+    }
+    const chinese = T('trace.locale') !== 'en'
+    const checksOnly = !status.startedAt && !status.usage && !status.output && status.events.length > 0
       && status.events.every(event => /^(routeInfo: |gate: |listModels\()/.test(event.text))
     const state = status.error ? T('trace.failed') : status.active ? T('trace.active') : checksOnly ? T('trace.checks') : T('trace.done')
     chip(active, state, status.error ? 'off' : status.active ? 'on' : 'idle')
     text(failure, failureMessage(status))
     const effort = chinese && status.effort ? effortLabel(status.effort) : status.effort
     text(meta, [status.provider, status.model, effort].filter(Boolean).join(' / '))
+    if (previous?.chinese === chinese && sameEvents(previous.events, status.events)) return
+    previous = { events: status.events, chinese }
+    const events = traceRows(status.events, chinese)
+    while (rows.length > events.length) rows.pop()?.el.remove()
     events.forEach((event, index) => {
       let item = rows[index]
       if (item === undefined) {
@@ -486,36 +500,55 @@ function createTrace(host: HTMLElement): (status: PredictStatus | null) => void 
 /** Switch between the two local conditional distributions. Never show example counts. */
 function createLearning(host: HTMLElement): (visible: boolean) => void {
   const head = element('div', 'preference-head')
-  const description = element('p', 'note')
+  const status = element('p', 'note')
+  status.setAttribute('role', 'status')
   const warning = element('div', 'confirm')
   const toggle = preferenceSwitch(T('settings.personalize'), 'dsh-np-learning-switch', () => {
     if (!getPrefs().personalize) setPref('personalize', true)
     else display(warning, true)
   })
-  head.append(element('strong', 'learning-title', '跨会话学习'), toggle)
+  const learningTitle = element('span', 'row-name')
+  const learningHelp = helpText('跨会话学习', T('settings.personalize.note'))
+  learningTitle.appendChild(learningHelp)
+  head.append(learningTitle, toggle)
   warning.append(element('span', 'confirm-text', '关闭会清空同一 DSH 宿主下所有窗口共享的学习计数。'),
     action('reset', '取消', () => display(warning, false)),
     action('reset', '关闭并清空', () => setPref('personalize', false)))
   display(warning, false)
   const title = element('div', 'learning-head')
-  title.append(head, description, warning)
+  title.append(head, status, warning)
 
   const data = element('div', 'learning-data')
   const chooser = element('div', 'segments')
   let byScene = true
-  const sceneButton = action('segment', '场景与意图', () => { byScene = true; update(true) })
-  const styleButton = action('segment', '意图与表达', () => { byScene = false; update(true) })
-  chooser.append(sceneButton, styleButton)
+  function segment(label: string, help: string, scene: boolean) {
+    const button = action('segment', '', () => { byScene = scene; update(true) })
+    button.appendChild(helpText(label, help))
+    chooser.appendChild(button)
+    return button
+  }
+  const sceneButton = segment('场景与意图', T('learning.scene.note'), true)
+  const styleButton = segment('意图与表达', T('learning.style.note'), false)
   const table = element('table', 'counts')
   const headers = element('tr', 'counts-head')
-  const source = element('th', 'source')
-  const value = element('th', 'value-label')
-  headers.append(source, value, element('th', 'samples', '样本数'))
+  function column(name: string, label: string, help: string) {
+    const cell = element('th', name)
+    const caption = helpText(label, help)
+    cell.appendChild(caption)
+    headers.appendChild(cell)
+    return (title: string, note: string) => {
+      text(caption, title)
+      describeHelp(caption, note)
+    }
+  }
+  const source = column('source', '上一条回复', T('learning.reply.note'))
+  const value = column('value-label', '意图分布', T('learning.intents.note'))
+  column('samples', '样本数', T('learning.samples.note'))
   const thead = document.createElement('thead')
   thead.appendChild(headers)
   const body = document.createElement('tbody')
   table.append(thead, body)
-  const rows = Array.from({ length: Math.max(REPLY_KINDS.length, LEARNABLE_INTENTS.length) + 1 }, () => {
+  function createRow() {
     const tr = document.createElement('tr')
     const name = element('th', 'count-name')
     name.scope = 'row'
@@ -524,9 +557,10 @@ function createLearning(host: HTMLElement): (visible: boolean) => void {
     tr.append(name, label, number)
     body.appendChild(tr)
     return { tr, name, label, number }
-  })
+  }
+  const rows: ReturnType<typeof createRow>[] = []
   data.append(chooser, table)
-  host.append(title, data)
+  inputGroup(host, 'learning', '偏好学习', T('settings.learning.note')).append(title, data)
   function update(visible: boolean): void {
     const prefs = getPrefs()
     if (!visible || !prefs.personalize) display(warning, false)
@@ -534,24 +568,26 @@ function createLearning(host: HTMLElement): (visible: boolean) => void {
     const stats = learningSummary()
     toggle.disabled = prefs.learningStatus === 'loading' || prefs.learningStatus === 'unavailable'
     const label = prefs.learningStatus === 'loading' ? '读取中' : toggle.disabled ? '不可用' : prefs.personalize ? '已开启' : '已关闭'
-    updateSwitch(toggle, prefs.personalize, label, T('settings.personalize.note'))
+    updateSwitch(toggle, prefs.personalize, label, T('settings.personalize'))
     display(data, !!stats)
-    text(description, prefs.learningStatus !== 'ready' ? T(`learning.${prefs.learningStatus}`)
-      : !stats ? '自动学习你的表达习惯和任务偏好，让下一句预测更符合你的使用习惯。学习数据保存在本地，所有会话共享，无需额外调用 AI。'
-      : prefs.promptOverride.trim() ? '自定义提示词不附加偏好统计。只有模型返回 previous 标签时才计数。'
-      : '同一 DSH 宿主的窗口共享分类计数。偏好学习不保存消息原文。')
-    if (!stats) return
+    describeHelp(learningHelp, T('settings.personalize.note')
+      + (prefs.promptOverride.trim() ? '\n' + T('settings.customLearning.note') : ''))
+    text(status, prefs.learningStatus === 'ready' ? '' : T(`learning.${prefs.learningStatus}`))
+    display(status, prefs.learningStatus !== 'ready')
+    if (!stats) {
+      while (rows.length) rows.pop()?.tr.remove()
+      return
+    }
     sceneButton.setAttribute('aria-pressed', String(byScene))
     styleButton.setAttribute('aria-pressed', String(!byScene))
-    text(source, byScene ? '上一条回复' : '消息意图')
-    text(value, byScene ? '意图分布' : '表达分布')
+    source(byScene ? '上一条回复' : '消息意图', T(byScene ? 'learning.reply.note' : 'learning.intent.note'))
+    value(byScene ? '意图分布' : '表达分布', T(byScene ? 'learning.intents.note' : 'learning.shapes.note'))
     const items = byScene
-      ? [{ name: '所有场景', ...stats.intent }, ...stats.byReply.map(s => ({ name: REPLIES[s.key], ...s }))]
-      : [{ name: '所有意图', ...stats.style }, ...stats.byIntent.map(s => ({ name: INTENTS[s.key], ...s }))]
-    rows.forEach(({ tr, name, label, number }, i) => {
-      const item = items[i]
-      display(tr, !!item && (i === 0 || item.total > 0))
-      if (!item) return
+      ? [{ name: '所有场景', ...stats.intent }, ...stats.byReply.filter(s => s.total > 0).map(s => ({ name: REPLIES[s.key], ...s }))]
+      : [{ name: '所有意图', ...stats.style }, ...stats.byIntent.filter(s => s.total > 0).map(s => ({ name: INTENTS[s.key], ...s }))]
+    while (rows.length > items.length) rows.pop()?.tr.remove()
+    items.forEach((item, i) => {
+      const { name, label, number } = (rows[i] ??= createRow())
       text(name, item.name)
       const lines = item.entries.filter(entry => entry.count > 0)
         .map(entry => `${LEARNING_LABELS[entry.key]} ${entry.count} 条（${entry.percent}）`)
@@ -562,15 +598,10 @@ function createLearning(host: HTMLElement): (visible: boolean) => void {
   return update
 }
 
-/** A persistent preference with a short description and a native switch. */
+/** Keep help and the setting itself independently operable. */
 function switchRow(label: string, help: string, name: string, change: () => void) {
-  const line = element('div', 'switch-row')
-  const copy = element('div', 'switch-copy')
-  copy.appendChild(element('span', 'preference-title', label))
-  if (help) copy.appendChild(element('p', 'note', help))
   const button = preferenceSwitch(label, 'dsh-np-' + name, change)
-  line.append(copy, button)
-  return { line, button }
+  return { line: predictionRow(label, help, button, 'switch-row'), button }
 }
 
 function diskSize(bytes: number): string {
@@ -589,7 +620,8 @@ function createStorage(host: HTMLElement): (visible: boolean) => void {
   const total = element('span', 'storage-total')
   const refresh = action('storage-refresh', '', () => void load())
   refresh.append(panelIcon('refresh'), element('span', 'link-label', T('storage.refresh')))
-  header.append(element('strong', 'learning-title', T('storage.title')), total, refresh)
+  const diskHelp = T('storage.title.note') + '\n' + T('storage.directory') + ' ~/.dsh/dsh-next-prompt/'
+  header.append(settingLabel('strong', 'learning-title', T('storage.title'), diskHelp), total, refresh)
   const feedback = element('p', 'note')
   feedback.setAttribute('role', 'status')
   const confirm = element('div', 'confirm')
@@ -608,13 +640,13 @@ function createStorage(host: HTMLElement): (visible: boolean) => void {
     const clear = action('reset', T('storage.clear'), () => ask(target))
     clear.dataset.clear = target
     clear.setAttribute('aria-label', `${T('storage.clear')} ${label}`)
-    line.append(element('span', 'storage-label', label), value, clear)
+    const help = T(target === 'contexts' ? 'storage.retention' : 'storage.metrics.note')
+    line.append(settingLabel('span', 'storage-label', label, help), value, clear)
     return { line, clear, value }
   }
   const contexts = entry('contexts')
   const metrics = entry('metrics')
-  section.append(header, contexts.line, metrics.line, feedback, confirm, element('p', 'note', T('storage.retention')),
-    element('p', 'note', `${T('storage.directory')} ~/.dsh/dsh-next-prompt/`))
+  section.append(header, contexts.line, metrics.line, feedback, confirm)
   host.appendChild(section)
   function render(usage: StorageUsage | undefined, message = ''): void {
     display(feedback, !!message)
@@ -678,13 +710,18 @@ export function mountAssistantSettings(host: HTMLElement, renderControls: Render
   tabs.setAttribute('aria-label', T('settings.nav'))
   header.append(title, configHost)
   host.append(header, tabs)
-  const names = { model: '预测设置', input: '输入辅助', learning: '偏好学习', privacy: '数据与隐私' }
+  const names = { model: '预测设置', input: '输入与偏好', privacy: '数据与隐私' }
   type Page = keyof typeof names
   let selected: Page = 'model'
   function page(key: Page) {
     const button = action('tab', '', () => {
-      if (key !== 'model') renderControls(null)
+      help.hide()
+      if (selected === key) return
+      if (selected === 'model') renderControls(null)
+      if (selected === 'input') learning?.(false)
+      if (selected === 'privacy') updatePrivacy?.(false)
       selected = key
+      showPage()
       update()
     })
     button.dataset.tab = key
@@ -695,32 +732,46 @@ export function mountAssistantSettings(host: HTMLElement, renderControls: Render
     host.appendChild(pane)
     return { key, button, pane }
   }
-  const pages = [page('model'), page('input'), page('learning'), page('privacy')] as const
-  const [model, input, preferences, privacy] = pages
-  const enabled = switchRow(T('settings.enabled'), '每轮助手回复结束后，在空白输入框中显示下一句建议。', 'settings-enable',
+  const pages = [page('model'), page('input'), page('privacy')] as const
+  const [model, input, privacy] = pages
+  const enabled = switchRow(T('settings.enabled'), T('settings.enabled.note'), 'settings-enable',
     () => setPref('enabled', !getPrefs().enabled))
   model.pane.appendChild(enabled.line)
   const settings = createSettings(model.pane, configHost, renderControls)
-  const assistance = createAssistance(input.pane)
-  const learning = createLearning(preferences.pane)
-  const updatePrivacy = createPrivacy(privacy.pane)
-  function update(): void {
+  const help = mountSettingsHelp(host)
+  help.register(model.pane)
+  let assistance: ReturnType<typeof createAssistance> | undefined
+  let learning: ReturnType<typeof createLearning> | undefined
+  let updatePrivacy: ReturnType<typeof createPrivacy> | undefined
+  function showPage(): void {
     for (const { key, button, pane } of pages) {
       display(pane, selected === key)
       button.setAttribute('aria-pressed', String(selected === key))
     }
-    learning(selected === 'learning')
+    if (selected === 'input' && !assistance) {
+      assistance = createAssistance(input.pane)
+      learning = createLearning(input.pane)
+      help.register(input.pane)
+    } else if (selected === 'privacy' && !updatePrivacy) {
+      updatePrivacy = createPrivacy(privacy.pane)
+      help.register(privacy.pane)
+    }
+  }
+  function update(): void {
     if (selected === 'model') {
       updateSwitch(enabled.button, getPrefs().enabled, '', T('settings.enabled'))
       settings(panelStatus(), routeChoices())
-    }
-    if (selected === 'input') assistance()
-    updatePrivacy(selected === 'privacy')
+    } else if (selected === 'input') {
+      assistance?.()
+      learning?.(true)
+    } else updatePrivacy?.(true)
   }
+  showPage()
   const unsubscribe = watchSettings(update)
   return () => {
+    help.dispose()
     unsubscribe()
-    updatePrivacy(false)
+    updatePrivacy?.(false)
     const field = document.activeElement
     if (field instanceof HTMLTextAreaElement && host.contains(field)) field.blur()
     host.replaceChildren()
@@ -737,7 +788,7 @@ function createPanel(host: HTMLDivElement, openSettings: () => boolean): () => v
   const home = element('section', 'quick')
   const run = createRunView(home)
   const log = element('section', 'log')
-  const trace = createTrace(log)
+  let trace: ReturnType<typeof createTrace> | undefined
   const footer = element('div', 'panel-foot')
   const inspect = action('inspect', '', () => setTab('trace'))
   inspect.append(panelIcon('trace'), element('span', 'link-label', '查看调用轨迹'))
@@ -758,8 +809,10 @@ function createPanel(host: HTMLDivElement, openSettings: () => boolean): () => v
     display(log, inspecting)
     display(inspect, !inspecting)
     display(back, inspecting)
-    if (inspecting) trace(panelStatus())
-    else run(panelStatus())
+    if (inspecting) {
+      trace ??= createTrace(log)
+      trace(panelStatus())
+    } else run(panelStatus())
   }
 }
 

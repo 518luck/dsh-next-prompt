@@ -1,5 +1,11 @@
 import type { TraceEvent } from './predict.ts'
 
+/** The bridge may clone an unchanged rolling log on every reasoning update. */
+export function sameEvents(a: readonly TraceEvent[], b: readonly TraceEvent[]): boolean {
+  return a === b || (a.length === b.length && a.every((event, i) =>
+    event.t === b[i]?.t && event.text === b[i]?.text))
+}
+
 /** Presentation only. The host keeps its original messages and timestamps. */
 export interface TraceRow {
   label: string

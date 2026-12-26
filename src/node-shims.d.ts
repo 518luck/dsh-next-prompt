@@ -11,7 +11,7 @@
  */
 
 declare module 'node:buffer' {
-  export const Buffer: { byteLength(text: string): number }
+  export const Buffer: { byteLength(text: string): number; from(text: string): Uint8Array }
 }
 
 declare module 'node:crypto' {
@@ -30,7 +30,7 @@ declare module 'node:fs/promises' {
   /** Append one string to a file, creating it when absent. */
   export function appendFile(path: string, data: string, options: { mode: number }): Promise<void>
   export function readdir(path: string, options: { withFileTypes: true }): Promise<{ name: string; isFile(): boolean }[]>
-  export function writeFile(path: string, data: string, options: { flag: 'wx'; mode: number }): Promise<void>
+  export function writeFile(path: string, data: string | Uint8Array, options: { flag: 'wx'; mode: number }): Promise<void>
   export function unlink(path: string): Promise<void>
   /** Rename or replace a path. */
   export function rename(from: string, to: string): Promise<void>

@@ -57,6 +57,22 @@ test('new idle snapshots with no meaningful context change preserve both project
   assert.equal(edited.turns[0].text, '前面已对齐的意图修正')
 })
 
+test('the first usable block shape is read once without evaluating legacy fallbacks', () => {
+  const reader = createPredictionContextReader()
+  let reads = 0
+  const result = reader.select({ nodes: [{
+    kind: 'assistant-step', anchorSeq: 10,
+    data: {
+      get blocks() { reads++; return [{ kind: 'text', text: ' 回答 ' }] },
+      get content() { assert.fail('modern blocks already available') },
+      providerMetadata: { provider: 'p', model: 'm' },
+    },
+    get content() { assert.fail('no legacy fallback needed') },
+  }, { kind: 'user', content: [{ type: 'text', text: '  ' }] }] }, true)
+  assert.deepEqual(result.turns, [{ role: 'assistant', replyId: '10', text: '回答', provider: 'p', model: 'm' }])
+  assert.equal(reads, 1)
+})
+
 test('a same-node-count edit on reused node objects produces an updated context', () => {
   const source = conversation()
   const reader = createPredictionContextReader()

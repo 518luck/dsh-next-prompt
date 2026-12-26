@@ -6,7 +6,9 @@ export function predictionKey(input: {
   readonly sessionId: string
   readonly turns: readonly (ContextEntry & { readonly replyId?: string })[]
 }): string {
-  return JSON.stringify([input.sessionId, replyKey(input.turns, input.turns.at(-1)?.replyId)])
+  // replyKey is already JSON. Embed it directly so a long legacy transcript
+  // isn't serialized and escaped a second time just to scope it to a session.
+  return `[${JSON.stringify(input.sessionId)},${replyKey(input.turns, input.turns.at(-1)?.replyId)}]`
 }
 
 /** One attempt chain, including its debounce and any transport retry. */

@@ -14,14 +14,15 @@ const loader = registerHooks({
       const source = 'export const observeSubmission=(...args)=>globalThis.hooks.submissions.push(args)'
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true }
     }
-    if (specifier === 'react' && context.parentURL?.endsWith('/src/client/useHistory.ts')) {
-      const source = 'export const useRef=v=>globalThis.hooks.ref(v), useEffect=(f,d)=>globalThis.hooks.effect(f,d)'
+    if (specifier === 'react') {
+      const source = 'export const useRef=v=>globalThis.hooks.ref(v), useEffect=(f,d)=>globalThis.hooks.effect(f,d), useCallback=f=>f'
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true }
     }
     return next(specifier, context)
   },
 })
 const { useHistory } = await import('../src/client/useHistory.ts')
+const { useBrowse } = await import('../src/client/useBrowse.ts')
 loader.deregister()
 
 function composer(t, stored) {
@@ -61,6 +62,60 @@ function composer(t, stored) {
 }
 
 const message = (seq, text = String(seq)) => ({ seq, text })
+
+function browseDraft(t, c, draft) {
+  globalThis.HTMLTextAreaElement = class {}
+  const host = new HTMLTextAreaElement()
+  const card = { closest: () => null, querySelector: () => host }
+  host.closest = key => key === '[data-composer-card]' ? card : null
+  host.getAttribute = () => null
+  globalThis.document = { activeElement: host, querySelectorAll: () => [card] }
+  t.after(() => { delete globalThis.document; delete globalThis.HTMLTextAreaElement })
+  const live = { draft, inputActions: { setDraft: text => { live.draft = text } } }
+  const { handleArrow } = useBrowse({ ...c.refs, liveRef: { current: live } })
+  return key => {
+    host.selectionStart = host.selectionEnd = live.draft.length
+    assert.equal(handleArrow({ key, preventDefault() {}, stopPropagation() {} }), true)
+    return live.draft
+  }
+}
+
+test('paging keeps the selected occurrence and pending draft through a prefix walk', t => {
+  const c = composer(t)
+  const arrow = browseDraft(t, c, '核对')
+  const same = '核对接口返回'
+  c.render([message(5, same), message(8, '核对页面'), message(10, same)])
+  assert.equal(arrow('ArrowUp'), same)
+  c.render([message(1, same), message(2, '早期问题')])
+  assert.equal(arrow('ArrowUp'), '核对页面')
+  c.render([message(7, '核对日志'), message(9, '其他问题')])
+  assert.equal(arrow('ArrowDown'), same)
+  assert.equal(arrow('ArrowDown'), '核对')
+  assert.equal(c.refs.browseRef.current, RESET_BROWSE)
+})
+
+test('paging in either history mode leaves ↓ able to restore the pending line', t => {
+  const c = composer(t)
+  const arrow = browseDraft(t, c, '核对')
+  c.render([message(8, '核对接口')])
+  assert.equal(arrow('ArrowUp'), '核对接口')
+  c.render([message(4, '核对页面')])
+  assert.equal(arrow('ArrowDown'), '核对')
+  setPref('globalHistory', true)
+  assert.equal(arrow('ArrowUp'), '核对接口')
+  c.render([message(2, '核对日志')])
+  assert.equal(arrow('ArrowDown'), '核对')
+})
+
+test('↓ restores the draft if the older page evicts the recalled entry from a full global ring', t => {
+  const c = composer(t, ['核对旧项', ...Array.from({ length: RING_CAP - 2 }, (_, i) => String(i)), '当前'])
+  const arrow = browseDraft(t, c, '核对')
+  c.render([message(8, '当前')])
+  assert.equal(arrow('ArrowUp'), '核对旧项')
+  c.render([message(4, '核对新增')])
+  assert.equal(c.stored.includes('核对旧项'), false)
+  assert.equal(arrow('ArrowDown'), '核对')
+})
 
 test('enabling an empty ring saves the current session immediately and skips unchanged renders', t => {
   const c = composer(t)

@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DEFAULT_SETTINGS, hintOverride, parseSettings, settingsYaml } from '../src/config.ts'
+import { CONFIG_SOURCE } from '../src/configSource.ts'
+import { compileConfig } from '../src/configSchema.ts'
 import { learningTotals, emptyLearning } from '../src/learningState.ts'
 import { REPLY_KINDS } from '../src/client/learning.ts'
 import { DEFAULT_PROMPT, LEARNABLE_INTENTS, SHAPES, judgePrediction, buildMessage, buildSystem, formatCorrection } from '../src/prompt.ts'
@@ -107,5 +109,28 @@ test('partial settings preserve the rest, invalid settings fail before applying 
     'model: "v2"', 'provider: ""\nmodel: v2', 'prompt: {}', 'prompt: test\nprompt: other',
     'prompt: [', 'prompt: !invalid test', 'temperature: false', 'metrics: true']) {
     assert.throws(() => parseSettings(raw, existing), undefined, raw)
+  }
+})
+
+test('the build validates the same file as source consumers and keeps inline comments outside the prompt', () => {
+  const source = CONFIG_SOURCE.replaceAll('\r\n', '\n')
+  assert.deepEqual(parseSettings(source), DEFAULT_SETTINGS)
+  assert.deepEqual(compileConfig(source.replaceAll('\n', '\r\n')), compileConfig(source))
+  const custom = compileConfig(source.replace(/^prompt:[\s\S]*$/m, 'prompt: "hello" # note\n'))
+  assert.equal(custom.settings.prompt, 'hello')
+  assert.equal(custom.preview.parts.at(-1).literal, false)
+  assert.equal(custom.preview.suffix, ' # note\n')
+  assert.throws(() => compileConfig(source.replace(/^prompt:[\s\S]*$/m, 'prompt: ""')), /不能为空/)
+})
+
+test('compiled preview keeps comments and round-trips YAML punctuation, multiline and empty values', () => {
+  for (const prompt of ['', '  先保留缩进\n下一行', 'a\r\nb\n', '末尾换行\n\n', 'a\n\n---\n# 备注\n...\n  text: "是"']) {
+    const config = {
+      ...DEFAULT_SETTINGS, provider: 'null', model: '123: # "模型"', effort: 'true', prompt,
+      preferenceHints: { ...DEFAULT_SETTINGS.preferenceHints, intro: '首行\n  # 保留换行与 "引号"' },
+    }
+    const output = settingsYaml(config)
+    assert.match(output, /# provider 和 model/)
+    assert.deepEqual(parseSettings(output), config)
   }
 })

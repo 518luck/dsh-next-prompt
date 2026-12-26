@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ContextSummaries, prepareWindowContext, requestMeter } from '../src/windowContext.ts'
+import { ContextSummaries, conservativeRequestMeter, prepareWindowContext, requestMeter } from '../src/windowContext.ts'
 import { buildMessage, buildTranscript } from '../src/prompt.ts'
 
 // Deterministic request prices make capacity behavior observable without
@@ -35,6 +35,7 @@ test('a large real window keeps the complete history, including early intent bey
   const env = environment({ contextWindow: 128000 })
   const result = await prepareWindowContext(history, env.options)
   assert.equal(result.entries, history)
+  assert.equal(result.message, buildMessage(history))
   assert.equal(result.compacted, false)
   assert.equal(env.calls.length, 0)
   assert.ok(result.inputTokens + env.options.outputTokens < env.options.contextWindow)
@@ -72,6 +73,7 @@ test('request budget includes the actual system prompt, correction, framing and 
   const long = environment({ contextWindow: 10000, system: '完整自定义提示词。'.repeat(650), correction: '请修正格式。'.repeat(30) })
   const result = await prepareWindowContext(history, long.options)
   assert.equal(result.compacted, true)
+  assert.equal(result.message, buildMessage(result.entries, long.options.correction))
   assert.equal(result.inputTokens, measure(long.options.system, buildMessage(result.entries, long.options.correction)))
   assert.ok(result.inputTokens + long.options.outputTokens <= long.options.contextWindow)
 })
@@ -115,8 +117,44 @@ test('Harness request meter prices both actual messages and safely falls back on
   const seen = []
   const meter = requestMeter({ estimateMessage(message) { seen.push(message); return message.content[0].text.length + 8 } })
   assert.equal(meter('system', 'request'), 29)
-  assert.deepEqual(seen.map(message => message.role), ['system', 'user'])
+  assert.equal(meter('system', 'next'), 26)
+  assert.equal(meter('summary', 'next'), 27)
+  assert.deepEqual(seen.map(message => message.role), ['system', 'user', 'user', 'system', 'user'])
   assert.ok(Number.isFinite(requestMeter({ estimateMessage() { throw new Error('unavailable') } })('指令', '对话')))
+})
+
+test('both fallback prices preserve UTF-8 accounting without copying the encoded transcript', () => {
+  const estimate = requestMeter()
+  const conservative = conservativeRequestMeter(estimate)
+  for (const text of ['中文😀', 'a'.repeat(90_000), 'unpaired\ud800']) {
+    const bytes = new TextEncoder().encode('系统' + text).length
+    assert.equal(estimate('系统', text), Math.ceil(bytes / 3) + 16)
+    assert.equal(conservative('系统', text), bytes + 16)
+  }
+})
+
+test('long compaction probes stay local and still find maximal chunks as text density changes', async () => {
+  const history = [user('a'.repeat(120_000) + '中文'.repeat(60_000) + '😀'.repeat(20_000)), assistant('ok'),
+    user('继续'), assistant('完成')]
+  const source = buildTranscript(history.slice(0, 2))
+  const estimate = requestMeter()
+  let probeChars = 0
+  const env = environment({ contextWindow: 4096, measure(system, message) {
+    if (system !== 'Prediction instructions') probeChars += message.length
+    return estimate(system, message)
+  } })
+  const result = await prepareWindowContext(history, env.options)
+  assert.equal(result.message, buildMessage(result.entries))
+  const fragments = env.calls.map(call => call.message.split('Next chronological transcript fragment:\n')[1])
+  assert.equal(fragments.join(''), source)
+  for (const [i, call] of env.calls.entries()) {
+    const fits = message => estimate(call.system, message) + call.outputTokens <= env.options.contextWindow
+    assert.ok(fits(call.message))
+    assert.ok(!/[\uD800-\uDBFF]$/u.test(fragments[i]))
+    const next = fragments[i + 1]
+    if (next) assert.ok(!fits(call.message + String.fromCodePoint(next.codePointAt(0))))
+  }
+  assert.ok(probeChars < source.length * 10, `characters priced in summary probes: ${probeChars}`)
 })
 
 const rounds = count => Array.from({ length: count }, (_, i) => [

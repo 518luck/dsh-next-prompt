@@ -24,7 +24,7 @@ export interface ModelInput {
   readonly reasoningEffort?: string
 }
 
-/** One completed prediction. The attempt ID links a display to its local record. */
+/** The original attempt ID also identifies this record on later cache hits. */
 export interface PredictionRecord {
   readonly ts: number
   readonly attemptId: string

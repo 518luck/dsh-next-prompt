@@ -160,7 +160,8 @@ export function NextPrompt(props: NextPromptProps): null {
     get canRequest() { return available && reader.read().turns.at(-1)?.role === 'assistant' },
     get draft() { return apiRef.current.liveRef.current.draft },
     running,
-    suggestion: () => hasDraft ? apiRef.current.predict.panelSuggestion() : apiRef.current.predict.suggestion(),
+    // A dialog can hide the ghost without invalidating this reply's preview.
+    suggestion: () => apiRef.current.predict.panelSuggestion(),
     refreshing: () => apiRef.current.predict.refreshing(),
     acceptedSuggestion: () => apiRef.current.predict.acceptedSuggestion(),
     requestNow: () => apiRef.current.predict.requestNow(),
@@ -181,13 +182,23 @@ export function NextPrompt(props: NextPromptProps): null {
       const { predict: controls, liveRef: live, browsing: browse } = apiRef.current
       if (composerLocked(live.current)) return
 
-      if (!arrowKey && (!getPrefs().enabled || live.current.blocked)) return
+      // Reject native navigation before looking up cards and menus. Holding
+      // an arrow can otherwise trigger document-wide queries on every repeat.
+      if (arrowKey) {
+        if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
+        if (!getPrefs().promptHistory || !historyRef.current.length) return
+        if (event.key === 'ArrowDown' && browseRef.current.index === -1) return
+      } else {
+        if (!getPrefs().enabled || live.current.blocked || event.repeat) return
+        if (verdictKey && (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey)) return
+        if (acceptKey && live.current.draft !== '') return
+        if (manualKey && (apiRef.current.running || live.current.phase !== 'plain')) return
+      }
       const host = editorHost(live.current.sessionId)
       if (host === null) return
       const card = host.closest(COMPOSER_CARD)
       if (!card || card.querySelector('[data-trigger-menu]') || card.querySelector('[role="listbox"]')) return
       if (verdictKey) {
-        if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return
         // Opening the trace can leave focus in the composer. Its Escape closes
         // just the panel, and its controls own their Tab and arrow keys.
         if (event.key === 'Escape' && document.querySelector('.dsh-np-trace') !== null) return
@@ -195,9 +206,9 @@ export function NextPrompt(props: NextPromptProps): null {
         if (active?.closest(`${DIALOG_SURFACE}, .dsh-np-trace`)) return
         if (active && active !== document.body && active !== host) return
         if (acceptKey) {
-          if (live.current.draft !== '' || !controls.accept(event.key)) return
+          if (!controls.accept(event.key, host)) return
         } else {
-          if (!controls.visible()) return
+          if (!controls.visible(host)) return
           controls.dismiss()
         }
         event.preventDefault()
@@ -209,14 +220,12 @@ export function NextPrompt(props: NextPromptProps): null {
       // ↑/↓: prefix search (non-empty draft) or plain browse, restoring the
       // pending line at the bottom edge.
       if (arrowKey) {
-        if (!getPrefs().promptHistory) return
-        browse.handleArrow(event)
+        browse.handleArrow(event, host)
         return
       }
 
       // Ctrl/Cmd+Shift+Space: predict now.
       if (manualKey) {
-        if (event.repeat || apiRef.current.running || live.current.phase !== 'plain') return
         if (live.current.draft !== '' && live.current.sessionId) {
           setSessionId(live.current.sessionId)
           openTrace()
@@ -233,7 +242,7 @@ export function NextPrompt(props: NextPromptProps): null {
   // A dead bridge (host half absent) means no predictions at all; drop any ghost.
   useEffect(() => {
     if (getActiveBridge() === null) predict.clear()
-  }, [predict])
+  }, [predict.clear])
 
   return null
 }

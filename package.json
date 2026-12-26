@@ -100,6 +100,7 @@
     "prepare": "pnpm build",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",
+    "bench": "pnpm run build && node tests/benchmark.mjs",
     "test:effects": "node tests/run.mjs",
     "test:fixtures": "node tests/run.mjs --validate-cases",
     "metrics": "node tests/metrics.mjs"

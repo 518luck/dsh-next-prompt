@@ -36,7 +36,7 @@ import { disposeOverlay, installStyle } from './overlay.ts'
  * is one console line (the module loader caches the plugin's client half in the
  * host process, so a page refresh alone can serve stale bytes).
  */
-export const BUILD = '2026-12-26 input-assistant-settings'
+export const BUILD = '2026-12-26 event-driven'
 
 /** Required services: the slot registry, the locale service. */
 export const inject = ['slots', 'locale']
