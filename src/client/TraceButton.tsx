@@ -1,36 +1,21 @@
-/**
- * The trace button: a small persistent control in the composer's left tool row.
- *
- * It is a slot occupant rather than an overlay child on purpose — the overlay
- * repaints its content, and a button recreated there loses any click that
- * straddles a repaint (press on one node, release on its replacement).
- *
- * The icon is three meshed gears drawn here (original artwork, no imported
- * assets). The path data is generated from polar coordinates with eight teeth
- * each; a stroke-based approximation was tried first and dissolved into two
- * rings at 16px, so real tooth geometry is used instead.
- *
- * The three gears form a gear TRAIN, not a triangle: the two lower gears are
- * separated (their tips do not overlap), while the upper gear meshes with both.
- * That is the only arrangement where "adjacent gears turn opposite ways" can be
- * true — three mutually touching gears cannot turn at all.
- *
- * Tooth counts are equal, so meshing requires equal angular speed: the upper
- * gear runs clockwise, both lowers counter-clockwise, at the same period.
- *
- * The paths are also phase-shifted per gear (33.1°, 10.6°, 11.9°) so that a tooth
- * of one gear sits in the gap of its neighbour along the line of centres —
- * equal speeds alone would still grind teeth together.
- *
- * They turn while a prediction is running, and also while hovered, so the
- * motion can be checked without waiting for a prediction.
- *
- * @module dsh-next-prompt/client/TraceButton
- */
-import { useEffect, useState } from 'react'
-import { getActivity, subscribeActivity, type Activity } from './activity.ts'
+/** The composer uses the animated gears. The settings section keeps its feather. */
+import { useSyncExternalStore } from 'react'
+import type { JSX } from 'react'
+import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { getActivity, subscribeActivity } from './activity.ts'
 import { T } from './i18n.ts'
 import { openTrace } from './overlay.ts'
+import { paths } from './panelIcons.ts'
+import { setSessionId } from './tracePanel.ts'
+
+export function Feather({ size = 18 }: { size?: number }): JSX.Element {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" fill="none"
+      stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+      <path d={paths.prediction} />
+    </svg>
+  )
+}
 
 /** Eight-tooth outline centred on (12, 8). */
 const TOP_GEAR = 'M15.27 9.14L16.2 10.08L15.41 11.29L14.17 10.81A3.4 3.4 0 0 1 13.65 11.17L13.64 12.5L12.23 12.79L11.69 11.59A3.4 3.4 0 0 1 11.06 11.47L10.12 12.4L8.91 11.61L9.39 10.37A3.4 3.4 0 0 1 9.03 9.85L7.7 9.84L7.41 8.43L8.61 7.89A3.4 3.4 0 0 1 8.73 7.26L7.8 6.32L8.59 5.11L9.83 5.59A3.4 3.4 0 0 1 10.35 5.23L10.36 3.9L11.77 3.61L12.31 4.81A3.4 3.4 0 0 1 12.94 4.93L13.88 4L15.09 4.79L14.61 6.03A3.4 3.4 0 0 1 14.97 6.55L16.3 6.56L16.59 7.97L15.39 8.51Z'
@@ -56,13 +41,8 @@ function Gears(): JSX.Element {
   )
 }
 
-/**
- * The trace button.
- * @returns the button.
- */
-export function TraceButton(): JSX.Element {
-  const [activity, setCurrent] = useState<Activity>(getActivity)
-  useEffect(() => subscribeActivity(() => { setCurrent(getActivity()) }), [])
+export function TraceButton({ sessionId }: PropsRuntime<'conversation.input.left'>): JSX.Element {
+  const activity = useSyncExternalStore(subscribeActivity, getActivity)
   return (
     <button
       type="button"
@@ -74,6 +54,7 @@ export function TraceButton(): JSX.Element {
       onClick={(event) => {
         event.preventDefault()
         event.stopPropagation()
+        setSessionId(sessionId)
         openTrace()
       }}
     >

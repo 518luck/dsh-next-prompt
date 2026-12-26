@@ -1,61 +1,43 @@
 /**
  * Prompt-history browsing: the bash rules the composer's ↑/↓ implements.
  *
- * `useBrowse.handleArrow` is a React hook, so the state machine is exercised
- * here through the same pure helpers it calls (`prefixMatches`, `BrowseState`,
- * `RESET_BROWSE`) plus a faithful transcription of the handler's branches.
- * What matters is the contract: which line ↑ recalls, when the walk stops, and
- * that the pending line always comes back at the bottom edge.
+ * Exercise the real arrow handler, with a narrow React and composer stand-in.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { prefixMatches, RESET_BROWSE, stepPrefix } from '../src/client/browse.ts'
+import { registerHooks } from 'node:module'
+import { prefixMatches, RESET_BROWSE } from '../src/client/browse.ts'
 
-/** A composer stand-in: draft in, draft out, browse state kept beside it. */
+const loader = registerHooks({
+  resolve(id, context, next) {
+    const source = id === 'react' ? 'export const useCallback=f=>f'
+      : id === './editor.ts' ? 'export const editorHost=()=>document.activeElement,editorSelectionOffsets=()=>null' : null
+    return source ? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true } : next(id, context)
+  },
+})
+const { useBrowse } = await import('../src/client/useBrowse.ts')
+loader.deregister()
+
 function composer(history) {
-  const state = { draft: '', browse: RESET_BROWSE }
-  const setDraft = (text) => { state.draft = text }
-  const handleArrow = (key) => {
-    if (history.length === 0) return false
-    const browse = state.browse
-    if (key === 'ArrowDown' && browse.index === -1) return false
-    if (key === 'ArrowUp') {
-      if (browse.index === -1) {
-        if (state.draft !== '') {
-          const matches = prefixMatches(history, state.draft)
-          if (matches.length === 0) return true
-          const index = matches[matches.length - 1] ?? 0
-          state.browse = { index, saved: state.draft, lastSet: history[index], prefix: state.draft }
-          setDraft(history[index])
-        } else {
-          const index = history.length - 1
-          state.browse = { index, saved: '', lastSet: history[index] }
-          setDraft(history[index])
-        }
-      } else if (browse.prefix !== undefined) {
-        const stepped = stepPrefix(history, browse, -1)
-        if (stepped !== null) { state.browse = stepped.state; setDraft(stepped.text) }
-      } else {
-        const index = Math.max(0, browse.index - 1)
-        state.browse = { ...browse, index, lastSet: history[index] }
-        setDraft(history[index])
-      }
-      return true
-    }
-    // ArrowDown
-    if (browse.prefix !== undefined) {
-      const stepped = stepPrefix(history, browse, 1)
-      if (stepped !== null) { state.browse = stepped.state; setDraft(stepped.text) }
-      else { state.browse = RESET_BROWSE; setDraft(browse.saved) }
-    } else if (browse.index + 1 >= history.length) {
-      state.browse = RESET_BROWSE
-      setDraft(browse.saved)
-    } else {
-      const index = browse.index + 1
-      state.browse = { ...browse, index, lastSet: history[index] }
-      setDraft(history[index])
-    }
-    return true
+  globalThis.HTMLTextAreaElement = class {}
+  globalThis.document = { activeElement: { contains: () => true },
+    getSelection: () => ({ isCollapsed: true, anchorNode: document.activeElement, rangeCount: 0 }) }
+  const browseRef = { current: RESET_BROWSE }
+  const state = {
+    draft: '',
+    get browse() { return browseRef.current },
+    set browse(value) { browseRef.current = value },
+    inputActions: {
+      setDraft(text) { state.draft = text },
+      captureInsertion() { return state.span ?? { start: state.draft.length, end: state.draft.length } },
+    },
+  }
+  const browse = useBrowse({ liveRef: { current: state }, historyRef: { current: history }, browseRef })
+  const handleArrow = key => {
+    let prevented = false
+    const consumed = browse.handleArrow({ key, preventDefault() { prevented = true }, stopPropagation() {} })
+    assert.equal(prevented, consumed)
+    return consumed
   }
   return { state, handleArrow }
 }
@@ -117,7 +99,7 @@ test('↓ past the last prefix match restores the typed prefix itself', () => {
 test('a prefix with no match leaves the line untouched', () => {
   const c = composer(HISTORY)
   c.state.draft = '完全没有匹配的前缀'
-  assert.equal(c.handleArrow('ArrowUp'), true)
+  assert.equal(c.handleArrow('ArrowUp'), false)
   assert.equal(c.state.draft, '完全没有匹配的前缀')
   assert.deepEqual(c.state.browse, RESET_BROWSE)
 })
@@ -150,6 +132,35 @@ test('an edit ends the browse session so ↓ stops restoring the old line', () =
   assert.equal(c.handleArrow('ArrowDown'), false)
   assert.equal(c.state.draft, edited)
   // The edited text is now just a prefix with no history match, so ↑ leaves it.
-  assert.equal(c.handleArrow('ArrowUp'), true)
+  assert.equal(c.handleArrow('ArrowUp'), false)
   assert.equal(c.state.draft, edited)
+})
+
+test('native editing wins for unmatched multiline drafts, selections and a caret before the end', () => {
+  const c = composer(HISTORY)
+  c.state.draft = '第一行\n第二行'
+  assert.equal(c.handleArrow('ArrowUp'), false)
+  c.state.draft = '修改'
+  for (const span of [{ start: 1, end: 1 }, { start: 0, end: 2 }]) {
+    c.state.span = span
+    assert.equal(c.handleArrow('ArrowUp'), false)
+    assert.equal(c.state.draft, '修改')
+  }
+  delete c.state.span
+  assert.equal(c.handleArrow('ArrowUp'), true)
+  c.state.span = { start: 2, end: 2 }
+  assert.equal(c.handleArrow('ArrowDown'), false)
+  assert.equal(c.state.draft, '修改支付逻辑')
+})
+
+test('a cached insertion span at the end cannot override a newer DOM selection', () => {
+  const c = composer(HISTORY)
+  c.state.draft = '修改'
+  document.getSelection = () => ({ isCollapsed: false, anchorNode: document.activeElement })
+  assert.equal(c.handleArrow('ArrowUp'), false)
+  document.getSelection = () => ({ isCollapsed: true, anchorNode: document.activeElement, rangeCount: 1,
+    getRangeAt: () => ({ cloneRange: () => ({ setEnd() {}, toString: () => '改' }) }) })
+  document.activeElement.childNodes = []
+  assert.equal(c.handleArrow('ArrowUp'), false)
+  assert.equal(c.state.draft, '修改')
 })

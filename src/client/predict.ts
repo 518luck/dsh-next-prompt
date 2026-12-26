@@ -10,18 +10,29 @@
  * @module dsh-next-prompt/client/predict
  */
 
+import type { PreferenceHints } from '../config.ts'
+import type { MetricInput, PredictionUsage } from '../metrics.ts'
+import type { StorageTarget, StorageUsage } from '../recordTypes.ts'
+import type { LearningChange, LearningFrame } from '../learningState.ts'
+import type { Intent, PreviousLabels, Scene, Shape } from '../prompt.ts'
 import { abortable } from '../hostRuntime.ts'
 
 /** One role-tagged turn (mirrors the host contract). */
 export interface WireTurn {
   readonly role: 'user' | 'assistant'
   readonly text: string
+  readonly replyId?: string
   readonly provider?: string
   readonly model?: string
 }
 
 /** One prediction request (mirrors the host contract). */
 export interface PredictRequest {
+  readonly mode?: 'auto' | 'manual'
+  readonly captureId?: string
+  readonly replyId?: string
+  readonly includeLearning?: boolean
+  readonly deriveOnly?: boolean
   readonly turns: readonly WireTurn[]
   readonly context?: string
   readonly sessionId?: string
@@ -30,35 +41,27 @@ export interface PredictRequest {
   readonly effort?: string
   readonly temperature?: number
   readonly promptOverride?: string
+  readonly preferenceHints?: PreferenceHints
 }
+
+type CacheLookup = Pick<PredictRequest, 'sessionId' | 'replyId' | 'turns'>
 
 /** One prediction result, including an intentional silence. */
 export interface PredictResult {
+  readonly previous?: PreviousLabels
+  readonly usage?: PredictionUsage
   readonly text: string
-  /** True when the scene yielded no legal candidates; do not retry as failure. */
+  /** True when the model explicitly returned empty text. */
   readonly empty?: boolean
   /** The scene the host accepted, used to tag metrics. */
   readonly scene?: string
   /** The shape of the accepted candidate. */
   readonly shape?: string
-  /** Every candidate the model returned, for the metrics log. */
-  readonly candidates?: readonly { readonly text: string; readonly shape: string }[]
+  readonly intent?: string
 }
 
 /** One metrics event sent to the host for local persistence. */
-export interface MetricEvent {
-  readonly kind: 'shown' | 'accepted' | 'dismissed'
-  readonly sessionId?: string
-  readonly scene?: string
-  readonly shape?: string
-  readonly provider?: string
-  readonly model?: string
-  readonly length?: number
-  readonly hash?: string
-  readonly context?: string
-  readonly candidate?: string
-  readonly candidates?: readonly { readonly text: string; readonly shape: string }[]
-}
+export type MetricEvent = MetricInput
 
 /** One trace line from the host. */
 export interface TraceEvent {
@@ -81,6 +84,8 @@ export interface ModelChoice {
 
 /** Live pipeline status (mirrors the host contract). */
 export interface PredictStatus {
+  readonly previous?: PreviousLabels
+  readonly usage?: PredictionUsage
   readonly active: boolean
   readonly error?: string
   readonly startedAt?: number
@@ -90,7 +95,11 @@ export interface PredictStatus {
   readonly thinking?: boolean
   readonly reasoning?: string
   readonly output?: string
-  readonly scene?: 'options' | 'awaiting_action' | 'action_completed' | 'delivered' | 'unclear'
+  readonly mode?: 'auto' | 'manual'
+  readonly shape?: Shape
+  readonly intent?: Intent
+  readonly learningSamples?: { style: number; intent: number }
+  readonly scene?: Scene
   readonly empty?: boolean
   readonly efforts?: readonly string[]
   readonly inputTokens?: number
@@ -106,13 +115,18 @@ interface RemoteFace {
   $mount?: (contribution: unknown) => Promise<unknown>
   nextPrompt?: {
     predict?: (request: PredictRequest, signal?: AbortSignal) => Promise<unknown>
+    cachedPrediction?: (request: CacheLookup) => Promise<unknown>
     status?: () => Promise<unknown>
     note?: (note: string) => Promise<unknown>
     metric?: (event: MetricEvent) => Promise<unknown>
+    storageUsage?: () => Promise<unknown>
+    clearStorage?: (target: StorageTarget) => Promise<unknown>
     models?: () => Promise<unknown>
     routeInfo?: (provider: string, model: string, sessionId: string) => Promise<unknown>
     watch?: (request: PredictRequest, signal?: AbortSignal) => Promise<unknown> | unknown
     observe?: (signal?: AbortSignal) => Promise<unknown> | unknown
+    observeLearning?: (signal?: AbortSignal) => Promise<unknown> | unknown
+    updateLearning?: (change: LearningChange) => Promise<unknown>
   }
 }
 
@@ -140,6 +154,48 @@ const CONTRIBUTION = {
   package: 'dsh-next-prompt',
   descriptors: [
     {
+      id: 'dsh-next-prompt#nextPrompt/storageUsage',
+      service: 'nextPrompt',
+      namespace: 'nextPrompt',
+      method: 'storageUsage',
+      invocation: { kind: 'direct' },
+      parameters: [],
+      result: strictCodec('dsh-next-prompt#nextPrompt/storageUsage:result'),
+    },
+    {
+      id: 'dsh-next-prompt#nextPrompt/clearStorage',
+      service: 'nextPrompt',
+      namespace: 'nextPrompt',
+      method: 'clearStorage',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'target', wire: 'target', source: 'json', codec: strictCodec('dsh-next-prompt#nextPrompt/clearStorage:target') },
+      ],
+      result: strictCodec('dsh-next-prompt#nextPrompt/clearStorage:result'),
+    },
+    {
+      id: 'dsh-next-prompt#nextPrompt/observeLearning',
+      service: 'nextPrompt',
+      namespace: 'nextPrompt',
+      method: 'observeLearning',
+      cancellation: { parameter: 'signal' },
+      invocation: { kind: 'direct' },
+      mode: 'stream',
+      parameters: [],
+      result: strictCodec('dsh-next-prompt#nextPrompt/observeLearning:result'),
+    },
+    {
+      id: 'dsh-next-prompt#nextPrompt/updateLearning',
+      service: 'nextPrompt',
+      namespace: 'nextPrompt',
+      method: 'updateLearning',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'change', wire: 'change', source: 'json', codec: strictCodec('dsh-next-prompt#nextPrompt/updateLearning:change') },
+      ],
+      result: strictCodec('dsh-next-prompt#nextPrompt/updateLearning:result'),
+    },
+    {
       id: 'dsh-next-prompt#nextPrompt/predict',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
@@ -155,6 +211,17 @@ const CONTRIBUTION = {
         },
       ],
       result: strictCodec('dsh-next-prompt#nextPrompt/predict:result'),
+    },
+    {
+      id: 'dsh-next-prompt#nextPrompt/cachedPrediction',
+      service: 'nextPrompt',
+      namespace: 'nextPrompt',
+      method: 'cachedPrediction',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'request', wire: 'request', source: 'json', codec: strictCodec('dsh-next-prompt#nextPrompt/cachedPrediction:request') },
+      ],
+      result: strictCodec('dsh-next-prompt#nextPrompt/cachedPrediction:result'),
     },
     {
       id: 'dsh-next-prompt#nextPrompt/status',
@@ -267,14 +334,31 @@ const CONTRIBUTION = {
   ],
 } as const
 
+/** The selected prediction route and the session's own route can differ. */
+export interface RouteInfo {
+  readonly efforts: readonly string[]
+  readonly contextWindow?: number
+  readonly provider?: string
+  readonly model?: string
+  readonly sessionProvider?: string
+  readonly sessionModel?: string
+  readonly error?: string
+}
+
 /** The mounted bridge. */
 export interface PredictBridge {
+  storageUsage(): Promise<StorageUsage>
+  clearStorage(target: StorageTarget): Promise<StorageUsage>
+  observeLearning(signal?: AbortSignal): AsyncIterable<LearningFrame>
+  updateLearning(change: LearningChange): Promise<boolean>
   /**
    * Ask the host for a predicted next message.
    * @param request - turns plus the session whose route should predict.
    * @returns the predicted single-line message, or '' when unavailable.
    */
   predict(request: PredictRequest, signal?: AbortSignal): Promise<PredictResult>
+  /** Recover the result for this exact reply without calling a model. */
+  cachedPrediction(request: CacheLookup): Promise<string | undefined>
   /** Live pipeline status for the trace popover, or null when unavailable. */
   status(): Promise<PredictStatus | null>
   /** Record a client-side gate for the trace (fire and forget). */
@@ -292,13 +376,7 @@ export interface PredictBridge {
   /** Follow the predictor without starting a run (the panel's subscription). */
   observe(signal?: AbortSignal): AsyncIterable<PredictStatus>
   /** One route's declared tiers and window, resolved on demand. */
-  routeInfo(provider: string, model: string, sessionId: string): Promise<{
-    efforts: readonly string[]
-    contextWindow?: number
-    provider?: string
-    model?: string
-    error?: string
-  } | null>
+  routeInfo(provider: string, model: string, sessionId: string): Promise<RouteInfo | null>
 }
 
 /**
@@ -333,15 +411,15 @@ function unwrap<T>(raw: unknown): T | undefined {
 }
 
 /** Forward a transport stream with bounded local cancellation and disposal. */
-function statusStream(open: (signal: AbortSignal) => unknown, signal?: AbortSignal): AsyncIterable<PredictStatus> {
+function remoteStream<T>(open: (signal: AbortSignal) => unknown, signal?: AbortSignal): AsyncIterable<T> {
   return {
-    [Symbol.asyncIterator](): AsyncIterableIterator<PredictStatus> {
+    [Symbol.asyncIterator](): AsyncIterableIterator<T> {
       const lifetime = new AbortController()
       let handle: { dispose?: () => void } | undefined
       let inner: AsyncIterator<unknown> | undefined
       let opening: Promise<void> | undefined
       let closed = false
-      const done = (): IteratorResult<PredictStatus> => ({ done: true, value: undefined })
+      const done = (): IteratorResult<T> => ({ done: true, value: undefined })
       const close = (): void => {
         if (closed) return
         closed = true
@@ -364,20 +442,20 @@ function statusStream(open: (signal: AbortSignal) => unknown, signal?: AbortSign
       }
       return {
         [Symbol.asyncIterator]() { return this },
-        async next(): Promise<IteratorResult<PredictStatus>> {
+        async next(): Promise<IteratorResult<T>> {
           if (closed) return done()
           try {
             await abortable(ready(), lifetime.signal)
             while (!closed && inner !== undefined) {
               const item = await abortable(Promise.resolve(inner.next()), lifetime.signal)
               if (item.done) { close(); return done() }
-              const value = unwrap<PredictStatus>(item.value)
+              const value = unwrap<T>(item.value)
               if (value !== undefined && value !== null) return { done: false, value }
             }
           } catch { close() }
           return done()
         },
-        async return(): Promise<IteratorResult<PredictStatus>> { close(); return done() },
+        async return(): Promise<IteratorResult<T>> { close(); return done() },
       }
     },
   }
@@ -385,16 +463,17 @@ function statusStream(open: (signal: AbortSignal) => unknown, signal?: AbortSign
 
 /**
  * Bind the mounted namespace service into a bridge.
- * @param ctx - a context with `remote.nextPrompt` injected.
+ * @param ctx - a context with `remote:nextPrompt` injected.
  * @returns the bridge, or null when the namespace is not callable.
  */
 export function createBridge(ctx: unknown): PredictBridge | null {
-  // The namespace service key is `remote.<namespace>`; the dotted inject proxy
-  // refuses a read from a context that did not declare it, so resolve it with
-  // `ctx.get` instead (same lookup, no declaration requirement).
+  // The namespace service key is `remote:<namespace>` (0.4.0+; the old dotted
+  // spelling is only a deprecated alias). The dotted inject proxy refuses a
+  // read from a context that did not declare it, so resolve it with `ctx.get`
+  // instead (same lookup, no declaration requirement).
   const getService = (ctx as { get?: (key: string) => unknown }).get
   const api = typeof getService === 'function'
-    ? getService.call(ctx, 'remote.nextPrompt') as RemoteFace['nextPrompt']
+    ? getService.call(ctx, 'remote:nextPrompt') as RemoteFace['nextPrompt']
     : undefined
   const call = api?.predict
   if (typeof call !== 'function' || api === undefined) return null
@@ -405,26 +484,38 @@ export function createBridge(ctx: unknown): PredictBridge | null {
   const routeInfoCall = api.routeInfo
   const watchCall = api.watch
   const observeCall = api.observe
+  // Keep a failed read or clear distinct from an empty directory.
+  const storageResult = async (pending: Promise<unknown> | undefined): Promise<StorageUsage> => {
+    const usage = unwrap<StorageUsage>(await pending)
+    if (!usage || ![usage.contextCount, usage.contextBytes, usage.metricBytes, usage.maxCount,
+      usage.maxBytes, usage.maxMetricBytes].every(n => Number.isSafeInteger(n) && n >= 0)) {
+      throw new Error('Local record storage unavailable')
+    }
+    return usage
+  }
   return {
+    async storageUsage() { return storageResult(api.storageUsage?.()) },
+    async clearStorage(target) { return storageResult(api.clearStorage?.(target)) },
+    observeLearning(signal) {
+      return remoteStream<LearningFrame>(lifetime => api.observeLearning?.(lifetime), signal)
+    },
+    async updateLearning(change) {
+      try {
+        return unwrap<{ saved: boolean }>(await api.updateLearning?.(change))?.saved === true
+      } catch {
+        return false
+      }
+    },
     observe(signal?: AbortSignal): AsyncIterable<PredictStatus> {
-      return statusStream((lifetime) => observeCall?.call(api, lifetime), signal)
+      return remoteStream<PredictStatus>((lifetime) => observeCall?.call(api, lifetime), signal)
     },
     watch(request: PredictRequest, signal?: AbortSignal): AsyncIterable<PredictStatus> {
-      return statusStream((lifetime) => watchCall?.call(api, request, lifetime), signal)
+      return remoteStream<PredictStatus>((lifetime) => watchCall?.call(api, request, lifetime), signal)
     },
     async routeInfo(provider: string, model: string, sessionId: string) {
       if (typeof routeInfoCall !== 'function') return null
       try {
-        return unwrap<{
-          efforts: readonly string[]
-          contextWindow?: number
-          provider?: string
-          model?: string
-          error?: string
-        }>(
-          await (routeInfoCall as (p: string, m: string, s: string) => Promise<unknown>)
-            .call(api, provider, model, sessionId),
-        ) ?? null
+        return unwrap<RouteInfo>(await routeInfoCall.call(api, provider, model, sessionId)) ?? null
       } catch {
         return null
       }
@@ -450,38 +541,54 @@ export function createBridge(ctx: unknown): PredictBridge | null {
         // The request is the only JSON business argument; the descriptor
         // carries the optional AbortSignal as transport cancellation.
         if (signal?.aborted) return { text: '' }
-        const pending = call.call(api, request, signal)
-        const raw = signal === undefined ? await pending : await abortable(pending, signal)
-        const value = unwrap<{
-          text?: unknown
-          empty?: unknown
-          scene?: unknown
-          shape?: unknown
-          candidates?: unknown
-        }>(raw)
+        const invoke = async (payload: PredictRequest) => {
+          const pending = call.call(api, payload, signal)
+          const raw = signal === undefined ? await pending : await abortable(pending, signal)
+          return unwrap<{
+            previous?: PreviousLabels
+            text?: unknown
+            empty?: unknown
+            scene?: unknown
+            shape?: unknown
+            intent?: unknown
+            usage?: PredictionUsage
+            needsContext?: boolean
+          }>(raw)
+        }
+        // Let the host consult the complete conversation first. Only an explicit
+        // request for a fallback permits sending the UI snapshot or a second RPC.
+        const compact = !!request.sessionId && request.turns.length > 0 && request.mode !== undefined
+        const { context: _context, deriveOnly: _deriveOnly, ...structured } = request
+        let value = await invoke(compact ? { ...structured, turns: [], deriveOnly: true } : request)
+        if (compact && value?.needsContext === true && !signal?.aborted) value = await invoke(structured)
         const answer = typeof value?.text === 'string' ? value.text.trim() : ''
-        // The conversation often discusses this feature, so the model may append
-        // its own "press →" instruction; it is UI copy, never user content.
-        const candidates = Array.isArray(value?.candidates)
-          ? value.candidates
-            .filter((entry): entry is { text: string; shape: string } =>
-              typeof entry === 'object' && entry !== null
-              && typeof (entry as { text?: unknown }).text === 'string'
-              && typeof (entry as { shape?: unknown }).shape === 'string')
-            .map((entry) => ({ text: entry.text, shape: entry.shape }))
-          : undefined
         return {
-          text: answer
-            .replace(/[\s，,。.；;：:]*按?\s*(?:Tab|tab|→|➡|->)\s*(?:键)?\s*(?:接受|确认|补全|采纳)[。.!！]?\s*$/u, '')
-            .trim(),
+          text: answer,
           empty: value?.empty === true,
+          ...(value?.previous && { previous: value.previous }),
+          ...(value?.usage === undefined ? {} : { usage: value.usage }),
           ...(typeof value?.scene === 'string' ? { scene: value.scene } : {}),
           ...(typeof value?.shape === 'string' ? { shape: value.shape } : {}),
-          ...(candidates === undefined ? {} : { candidates }),
+          ...(typeof value?.intent === 'string' ? { intent: value.intent } : {}),
         }
       } catch {
         // Offline host, rate limit, cancelled call: simply no suggestion.
         return { text: '' }
+      }
+    },
+    async cachedPrediction({ sessionId, replyId, turns }) {
+      const last = turns.at(-1)
+      if (!sessionId || last?.role !== 'assistant') return undefined
+      try {
+        // Stable ids need only the last reply. Older sessions use the full text projection.
+        const raw = await api.cachedPrediction?.({
+          sessionId, ...(replyId ? { replyId } : {}),
+          turns: (replyId ? [last] : turns).map(({ role, text }) => ({ role, text })),
+        })
+        const text = typeof raw === 'string' ? raw : unwrap<string>(raw)
+        return typeof text === 'string' && text.trim() ? text : undefined
+      } catch {
+        return undefined
       }
     },
     async status(): Promise<PredictStatus | null> {

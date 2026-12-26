@@ -8,6 +8,7 @@ export class LatestValue<T> {
   constructor(value: T) { this.value = value }
 
   get subscriberCount(): number { return this.listeners.size }
+  get current(): T { return this.value }
 
   publish(value: T): void {
     if (this.ended) return

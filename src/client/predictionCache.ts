@@ -1,31 +1,12 @@
-/** The complete input that can change a prediction, independent of the UI. */
-export interface PredictionIdentity {
-  readonly sessionId: string
-  readonly turns: readonly {
-    readonly role: string
-    readonly text: string
-    readonly provider?: string
-    readonly model?: string
-  }[]
-  readonly provider?: string
-  readonly model?: string
-  readonly effort?: string
-  readonly temperature: number
-  readonly prompt: string
-}
+import { replyKey, type ContextEntry } from '../context.ts'
 
-/**
- * Keep the full input, including routing metadata. JSON tuples avoid both
- * delimiter collisions and the old last-600-characters aliasing bug. This key
- * remains in memory; it is never included in logs or sent to another service.
- */
-export function predictionKey(input: PredictionIdentity): string {
-  return JSON.stringify([
-    input.sessionId,
-    input.turns.map((turn) => [turn.role, turn.text, turn.provider ?? '', turn.model ?? '']),
-    input.provider ?? '', input.model ?? '', input.effort ?? '',
-    input.temperature, input.prompt,
-  ])
+/** One automatic attempt per session and settled assistant reply.
+ * Changes to generation settings only affect the next request or refresh. */
+export function predictionKey(input: {
+  readonly sessionId: string
+  readonly turns: readonly (ContextEntry & { readonly replyId?: string })[]
+}): string {
+  return JSON.stringify([input.sessionId, replyKey(input.turns, input.turns.at(-1)?.replyId)])
 }
 
 /** One attempt chain, including its debounce and any transport retry. */
@@ -39,9 +20,10 @@ export class PredictionCache<T> {
   private key: string | null = null
   private generation = 0
   private active: PredictionTicket | null = null
+  private dispatched = false
   private cached: T | undefined
 
-  /** Move to a different context or setting, invalidating both old work and data. */
+  /** Move to a different reply, invalidating both old work and data. */
   sync(key: string): boolean {
     if (key === this.key) return false
     this.key = key
@@ -49,9 +31,10 @@ export class PredictionCache<T> {
     return true
   }
 
-  /** A manual retry must bypass even a cached intentional silence. */
+  /** Only a new turn or explicit refresh resets an attempted prediction. */
   restart(): void {
     this.cancel()
+    this.dispatched = false
     this.cached = undefined
   }
 
@@ -63,6 +46,15 @@ export class PredictionCache<T> {
 
   get pending(): boolean {
     return this.active !== null
+  }
+
+  /** Cancelling the debounce is free. Once sent, only a refresh may try again. */
+  markDispatched(ticket: PredictionTicket): void {
+    if (this.owns(ticket)) this.dispatched = true
+  }
+
+  get attempted(): boolean {
+    return this.dispatched
   }
 
   read(key: string): T | undefined {
@@ -84,6 +76,7 @@ export class PredictionCache<T> {
   /** Only the owning attempt can finish the spinner or replace the cache. */
   finish(ticket: PredictionTicket, value?: T): boolean {
     if (!this.owns(ticket)) return false
+    this.dispatched = true
     this.active = null
     this.cached = value
     return true

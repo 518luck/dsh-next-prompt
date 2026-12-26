@@ -13,13 +13,40 @@ export const COMPOSER_CARD = '[data-composer-card]'
 /** The rc.1 Lexical contenteditable host attribute. */
 const EDITOR_HOST = '[data-composer-input]'
 
-/** The composer editor host (textarea on old DSH, contenteditable on new), if any. */
-export function editorHost(): HTMLTextAreaElement | HTMLElement | null {
-  const card = document.querySelector<HTMLElement>(COMPOSER_CARD)
+/** DSH locks the draft during command admission, command submission and ordinary sends. */
+export function composerLocked(live: { phase: string; removed: boolean }): boolean {
+  return live.removed || live.phase === 'adjudicating' || live.phase === 'submitting' || live.phase === 'sending'
+}
+
+const SESSION = '[data-conversation-session]'
+
+/** A session may have its own card alongside another embedded conversation.
+ * Older hosts without a session marker are unambiguous only with one card.
+ */
+export function composerCard(sessionId?: string): HTMLElement | null {
+  const cards = document.querySelectorAll<HTMLElement>(COMPOSER_CARD)
+  const first = cards[0]
+  if (!first) return null
+  if (cards.length === 1 && !first.closest(SESSION)) return first
+  if (sessionId === undefined) return cards.length === 1 ? first : null
+  return Array.from(cards).find(card => card.closest(SESSION)?.getAttribute('data-conversation-session') === sessionId) ?? null
+}
+
+/** Resolve the target's session, defaulting to the focused editor or the main card. */
+export function editorHost(sessionId?: string, target: Element | null = document.activeElement): HTMLTextAreaElement | HTMLElement | null {
+  const card = composerCard(sessionId)
   if (card === null) return null
+  // The input assistant is mounted under body, outside its composer's card.
+  const panel = target?.closest<HTMLElement>('.dsh-np-trace')
+  const activeCard = panel ? composerCard(panel.dataset.npSession)
+    : target?.closest(COMPOSER_CARD) ?? target?.closest(SESSION)?.querySelector(COMPOSER_CARD)
+      ?? document.querySelector(COMPOSER_CARD)
+  if (activeCard !== card) return null
   const textarea = card.querySelector<HTMLTextAreaElement>('textarea')
-  if (textarea !== null) return textarea
-  return card.querySelector<HTMLElement>(EDITOR_HOST)
+  const host = textarea ?? card.querySelector<HTMLElement>(EDITOR_HOST)
+  if (!host || host.getAttribute('aria-disabled') === 'true' || host.getAttribute('aria-readonly') === 'true') return null
+  if (textarea ? textarea.disabled || textarea.readOnly : host.getAttribute('contenteditable') === 'false') return null
+  return host
 }
 
 /** Is the event target the composer editor (the host or a node inside it)? */
@@ -97,25 +124,6 @@ export function editorSelectionOffsets(
   const end = hostOffsetOf(host, focusNode, focusOffset)
   if (start < 0 || end < 0) return null
   return { start: Math.min(start, end), end: Math.max(start, end) }
-}
-
-/**
- * The editor's selected text ('' when there is no selection inside it).
- * @param host - the composer editor host.
- * @returns the selected draft text.
- */
-export function editorSelectedText(host: HTMLTextAreaElement | HTMLElement): string {
-  if (host instanceof HTMLTextAreaElement) {
-    if (document.activeElement !== host) return ''
-    const start = host.selectionStart ?? 0
-    const end = host.selectionEnd ?? start
-    return end > start ? host.value.slice(start, end) : ''
-  }
-  const sel = document.getSelection()
-  if (sel === null || sel.isCollapsed || sel.rangeCount === 0) return ''
-  const anchorNode = sel.anchorNode
-  if (anchorNode === null || !host.contains(anchorNode)) return ''
-  return sel.toString()
 }
 
 /**

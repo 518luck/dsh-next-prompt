@@ -1,5 +1,5 @@
 /**
- * The trace panel: two tabs over the predictor's state.
+ * The prediction panel: settings, learned preferences and call trace.
  *
  *  - Settings: which model predicts, its reasoning tier, whether thinking is
  *    on, and how much of the context window the last call used. The model list
@@ -12,53 +12,71 @@
  *
  * @module dsh-next-prompt/client/tracePanel
  */
-import { getActiveBridge, type ModelChoice, type PredictStatus } from './predict.ts'
-import { subscribePrefs } from './prefs.ts'
+import { DEFAULT_SETTINGS } from '../config.ts'
+import { getActiveBridge, type ModelChoice, type PredictBridge, type PredictStatus, type RouteInfo } from './predict.ts'
+import { subscribeLearning, subscribePrefs } from './prefs.ts'
 import { frameTask } from './frameTask.ts'
 
 /** Which tab is showing. */
-let tab: 'settings' | 'trace' = 'settings'
-/** The route list, loaded once per open. */
-let choices: readonly ModelChoice[] = []
-/** The latest status. */
+export type PanelTab = 'prediction' | 'trace'
+let tab: PanelTab = 'prediction'
+/** The latest prediction and the settings for the next one are independent. */
 let status: PredictStatus | null = null
-/** The session the composer is bound to (published by the entry component). */
+let routeInfo: RouteInfo | null = null
+let routeRevision = 0
 let sessionId = ''
+let choices: readonly ModelChoice[] = []
+const modelLists = new WeakMap<PredictBridge, Promise<readonly ModelChoice[]>>()
 
-/**
- * Publish the current session id for panel-side lookups.
- *
- * The panel lives outside the slot component (it is a body-level popover), so
- * it cannot read the slot props; the entry publishes the id instead. Without
- * this the panel's routeInfo call carried an empty id and reported "no route
- * resolved" even though the predictor itself had resolved the route.
- * @param id - the session id, or '' when none is bound.
- */
+/** The observation stream describes past runs. Only the composer owns live edits. */
+interface PanelComposer {
+  canRequest: boolean
+  readonly draft: string
+  running: boolean
+  suggestion(): string | undefined
+  refreshing(): boolean
+  acceptedSuggestion(): string | undefined
+  requestNow(): void
+}
+const composers = new Map<string, PanelComposer>()
+
+export function bindPanelComposer(id: string, controls: PanelComposer): () => void {
+  composers.set(id, controls)
+  if (id === sessionId) refreshPanel()
+  return () => {
+    if (composers.get(id) !== controls) return
+    composers.delete(id)
+    if (id === sessionId) refreshPanel()
+  }
+}
+
+export function panelComposer(): PanelComposer | undefined {
+  return composers.get(sessionId)
+}
+
+/** Called when the composer switches session or selects another session model. */
 export function setSessionId(id: string): void {
-  if (sessionId !== id) resolvedKey = ''
+  if (sessionId !== id) status = null
   sessionId = id
+  if (panel !== null) panel.dataset.npSession = id
+  if (panel || settingsViews.size) void resolveRoute()
 }
 
-/** The published session id ('' before the entry mounts). */
-export function currentSessionId(): string {
-  return sessionId
-}
-
-/** The active route's resolved capabilities (efforts / window). */
-let routeEfforts: readonly string[] = []
-let routeWindow: number | undefined
 /** The panel element while open. */
 let panel: HTMLDivElement | null = null
 /** Repaint callback registered by the overlay (keeps DOM concerns there). */
 let render: ((host: HTMLDivElement) => void) | null = null
+const settingsViews = new Set<() => void>()
 let panelDisposers: Array<() => void> = []
 const panelFrame = frameTask(() => {
-  if (panel !== null && render !== null && !document.hidden) render(panel)
+  if (document.hidden) return
+  if (panel !== null && render !== null) render(panel)
+  for (const update of settingsViews) update()
 })
 
 /** Merge all status/settings changes into one paint of the visible panel. */
 export function refreshPanel(): void {
-  if (panel !== null && !document.hidden) panelFrame.schedule()
+  if ((panel !== null || settingsViews.size) && !document.hidden) panelFrame.schedule()
 }
 
 /** Visibility changes suspend queued DOM work without discarding state. */
@@ -82,8 +100,7 @@ export function getRouteChoice(): RouteChoice {
   if (routeChoice !== undefined) return routeChoice
   try {
     const raw = window.localStorage.getItem(ROUTE_KEY)
-    if (raw === null) return (routeChoice = {})
-    const parsed = JSON.parse(raw) as RouteChoice
+    const parsed: RouteChoice = raw === null ? DEFAULT_SETTINGS : JSON.parse(raw)
     return (routeChoice = {
       ...(typeof parsed.provider === 'string' && parsed.provider !== '' ? { provider: parsed.provider } : {}),
       ...(typeof parsed.model === 'string' && parsed.model !== '' ? { model: parsed.model } : {}),
@@ -106,7 +123,6 @@ export function setRouteChoice(choice: RouteChoice): void {
   }
   if (JSON.stringify(getRouteChoice()) === JSON.stringify(next)) return
   routeChoice = next
-  resolvedKey = ''
   try {
     window.localStorage.setItem(ROUTE_KEY, JSON.stringify(next))
   } catch {
@@ -123,7 +139,6 @@ export function subscribeRouteChoice(listener: () => void): () => void {
   const onStorage = (event: StorageEvent): void => {
     if (event.key !== ROUTE_KEY && event.key !== null) return
     routeChoice = undefined
-    resolvedKey = ''
     listener()
   }
   window.addEventListener('storage', onStorage)
@@ -138,9 +153,35 @@ export function ensurePanel(): HTMLDivElement {
   if (panel !== null) return panel
   const el = document.createElement('div')
   el.className = 'dsh-np-panel'
+  el.dataset.npSession = sessionId
   panel = el
-  panelDisposers = [subscribePrefs(refreshPanel), subscribeRouteChoice(refreshPanel)]
+  tab = 'prediction'
+  watchControls()
+  void resolveRoute()
   return el
+}
+
+/** DSH can mount settings without an active conversation or an open popup. */
+export function watchSettings(update: () => void): () => void {
+  settingsViews.add(update)
+  watchControls()
+  loadPanelRoutes()
+  update()
+  return () => {
+    settingsViews.delete(update)
+    releaseControls()
+  }
+}
+
+function watchControls(): void {
+  if (panelDisposers.length) return
+  let previous = getRouteChoice()
+  panelDisposers = [subscribePrefs(refreshPanel), subscribeLearning(refreshPanel), subscribeRouteChoice(() => {
+    const route = getRouteChoice()
+    if (route.provider !== previous.provider || route.model !== previous.model) void resolveRoute()
+    previous = route
+    refreshPanel()
+  })]
 }
 
 /** The open panel element, or null. */
@@ -150,10 +191,16 @@ export function panelNode(): HTMLDivElement | null {
 
 /** Drop the panel reference (the overlay owns removal). */
 export function forgetPanel(): void {
+  panel = null
+  releaseControls()
+}
+
+function releaseControls(): void {
+  if (panel || settingsViews.size) return
   panelFrame.cancel()
+  routeRevision++
   for (const dispose of panelDisposers) dispose()
   panelDisposers = []
-  panel = null
 }
 
 /**
@@ -173,7 +220,10 @@ function sameStatus(left: PredictStatus | null, right: PredictStatus | null): bo
   const keys = new Set([...Object.keys(a), ...Object.keys(b)])
   for (const key of keys) {
     if (key === 'events' || key === 'efforts') continue
-    if (a[key] !== b[key]) return false
+    if (key === 'usage' && left.usage && right.usage) {
+      const fields = new Set([...Object.keys(left.usage), ...Object.keys(right.usage)]) as Set<keyof typeof left.usage>
+      for (const field of fields) if (left.usage[field] !== right.usage[field]) return false
+    } else if (a[key] !== b[key]) return false
   }
   if (left.events.length !== right.events.length) return false
   if (!left.events.every((event, index) => event.t === right.events[index]?.t && event.text === right.events[index]?.text)) return false
@@ -182,34 +232,21 @@ function sameStatus(left: PredictStatus | null, right: PredictStatus | null): bo
   return efforts.length === otherEfforts.length && efforts.every((effort, index) => effort === otherEfforts[index])
 }
 
-/**
- * Feed new state and repaint.
- * @param next - the latest status.
- * @param list - the route list, when it just loaded.
- */
-export function updatePanel(next: PredictStatus | null, list?: readonly ModelChoice[]): void {
-  const previous = status
-  // Merge rather than replace: the host's snapshot does not carry the route
-  // facts this panel resolved on its own (efforts, window, provider/model when
-  // no run has happened), and overwriting dropped them on every poll.
-  if (next !== null) {
-    status = {
-      ...next,
-      ...(routeEfforts.length > 0 ? { efforts: routeEfforts } : {}),
-      ...(routeWindow === undefined ? {} : { contextWindow: routeWindow }),
-      ...(next.provider === undefined && status?.provider !== undefined ? { provider: status.provider } : {}),
-      ...(next.model === undefined && status?.model !== undefined ? { model: status.model } : {}),
-    }
-  } else if (status === null) {
-    status = null
+/** The host observes runs across sessions. Show only the bound conversation. */
+export function updatePanel(next: PredictStatus | null): void {
+  if (next?.sessionId && sessionId && next.sessionId !== sessionId) {
+    // Only the newest host run publishes frames. Once another session takes
+    // over, our pending run won't send a final frame to this observer.
+    if (!status?.active) return
+    next = null
   }
-  const choicesChanged = list !== undefined && choices !== list
-  if (list !== undefined) choices = list
-  if (!sameStatus(previous, status) || choicesChanged) refreshPanel()
+  if (sameStatus(status, next)) return
+  status = next
+  refreshPanel()
 }
 
 /** The current tab. */
-export function currentTab(): 'settings' | 'trace' {
+export function currentTab(): PanelTab {
   return tab
 }
 
@@ -217,7 +254,7 @@ export function currentTab(): 'settings' | 'trace' {
  * Switch tabs and repaint.
  * @param next - the tab to show.
  */
-export function setTab(next: 'settings' | 'trace'): void {
+export function setTab(next: PanelTab): void {
   if (tab === next) return
   tab = next
   refreshPanel()
@@ -228,50 +265,22 @@ export function routeChoices(): readonly ModelChoice[] {
   return choices
 }
 
-/** The route whose capabilities are already resolved (skip repeat calls). */
-let resolvedKey = ''
-
-/** The active route's declared tiers (from routeInfo or the last prediction). */
-export function activeEfforts(): readonly string[] {
-  if (routeEfforts.length > 0) return routeEfforts
-  return status?.efforts ?? []
+/** Route metadata for the settings controls, independent of the last run. */
+export function panelRoute(): RouteInfo | null {
+  return routeInfo
 }
 
-/** The active route's context window, when known. */
-export function activeWindow(): number | undefined {
-  return routeWindow ?? status?.contextWindow
-}
-
-/**
- * Resolve the active route's capabilities (no prediction needed).
- * @param provider - route id; empty follows the session.
- * @param model - model id; empty follows the session.
- * @param sessionId - the session whose route answers an empty provider/model.
- */
-export async function resolveRoute(provider: string, model: string, sessionId: string): Promise<void> {
+/** Resolve on open and on model changes, including storage events from other tabs. */
+async function resolveRoute(): Promise<void> {
+  const revision = ++routeRevision
+  routeInfo = null
+  refreshPanel()
   const bridge = getActiveBridge()
-  if (bridge === null) {
-    routeEfforts = []
-    routeWindow = undefined
-    return
-  }
-  // Reuse an already resolved route instead of repeating the host round trip.
-  const key = `${provider}\u0000${model}\u0000${sessionId}`
-  if (key === resolvedKey) return
-  resolvedKey = key
+  if (bridge === null) return
+  const { provider = '', model = '' } = getRouteChoice()
   const info = await bridge.routeInfo(provider, model, sessionId)
-  if (resolvedKey !== key) return
-  routeEfforts = info?.efforts ?? []
-  routeWindow = info?.contextWindow
-  // Merge what the route told us into the status the panel reads: without this
-  // the panel showed "未知路由 / 未指定思考档" until a full prediction ran.
-  status = {
-    ...(status ?? { active: false, events: [] }),
-    ...(info?.provider === undefined ? {} : { provider: info.provider, sessionProvider: info.provider }),
-    ...(info?.model === undefined ? {} : { model: info.model, sessionModel: info.model }),
-    ...(info?.contextWindow === undefined ? {} : { contextWindow: info.contextWindow }),
-    efforts: routeEfforts,
-  }
+  if (revision !== routeRevision || bridge !== getActiveBridge()) return
+  routeInfo = info
   refreshPanel()
 }
 
@@ -280,28 +289,22 @@ export function panelStatus(): PredictStatus | null {
   return status
 }
 
-/** Whether the route list has been loaded (the enumeration is not free). */
-let choicesLoaded = false
-/** Whether a load is already in flight. */
-let choicesLoading = false
-
-/**
- * Load the route list once, then repaint.
- *
- * Enumeration walks every provider and resolves each model, so it runs at most
- * once per page: reopening the panel reuses the list instead of re-asking the
- * host (which also kept appending diagnostic events to the trace).
- * @param force - reload even when a list is already cached.
- */
-export async function loadChoices(force = false): Promise<void> {
-  if (choicesLoading) return
-  if (choicesLoaded && !force) return
-  choicesLoading = true
-  try {
-    const list = await (getActiveBridge()?.models() ?? Promise.resolve([]))
-    choicesLoaded = true
-    updatePanel(status, list)
-  } finally {
-    choicesLoading = false
+/** Share expensive enumeration per bridge, and retry empty/failed loads on reopen. */
+export function loadPanelRoutes(): void {
+  if (!panel && !settingsViews.size) return
+  choices = []
+  void resolveRoute()
+  const bridge = getActiveBridge()
+  if (bridge === null || !settingsViews.size) return
+  let pending = modelLists.get(bridge)
+  if (pending === undefined) {
+    pending = bridge.models().catch(() => [])
+    modelLists.set(bridge, pending)
   }
+  void pending.then((list) => {
+    if (list.length === 0) modelLists.delete(bridge)
+    if (bridge !== getActiveBridge() || !settingsViews.size) return
+    choices = list
+    refreshPanel()
+  })
 }

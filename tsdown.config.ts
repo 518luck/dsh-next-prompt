@@ -5,6 +5,7 @@
  * browser module table, never bundled; everything else inlines.
  */
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import type { UserConfig } from 'tsdown'
 
 /** Package version, stamped into the client bundle. */
@@ -22,18 +23,31 @@ const EXTERNALS = [
   '@deepseek-ai/cordis',
   '@deepseek-ai/dsh-client-ui-conversation',
   '@deepseek-ai/dsh-client-ui-conversation/client',
+  '@deepseek-ai/dsh-client-ui-primitives/client',
   '@deepseek-ai/dsh-client-ui-slots',
 ]
 
 const NODE_ENV = 'production'
 
+// The client has no filesystem. Stamp the same YAML into both bundles.
+const inlineConfig = {
+  name: 'next-prompt-config',
+  load(id: string) {
+    if (!/\/configSource\.[jt]s$/.test(id)) return null
+    const source = readFileSync(new URL('./dsh-next-prompt.yaml', import.meta.url), 'utf8')
+    return 'export const CONFIG_SOURCE = ' + JSON.stringify(source)
+  },
+}
+
 export default [
   {
     name: ID,
+    plugins: [inlineConfig],
     entry: ['lib/types/index.js'],
     outDir: 'lib',
     format: ['esm'],
     platform: 'node',
+    deps: { onlyBundle: ['yaml'] },
     target: 'es2024',
     fixedExtension: false,
     dts: false,
@@ -42,13 +56,16 @@ export default [
   {
     name: `${ID}/client`,
     entry: { client: 'src/client/index.ts' },
+    plugins: [inlineConfig],
     outDir: 'lib',
     format: 'cjs',
     platform: 'browser',
+    // DSH's module table has no node:buffer or process shims.
+    alias: { yaml: fileURLToPath(new URL('./browser/index.js', import.meta.resolve('yaml/package.json'))) },
     dts: false,
     sourcemap: true,
     clean: false,
-    external: EXTERNALS,
+    deps: { neverBundle: EXTERNALS, onlyBundle: ['yaml'] },
     define: {
       __NP_VERSION__: JSON.stringify(VERSION),
       'process.env.NODE_ENV': JSON.stringify(NODE_ENV),

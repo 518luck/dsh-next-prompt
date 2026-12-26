@@ -1,18 +1,14 @@
 /**
- * The composer's prompt history: the append-only list built from the session's
- * own user messages, the cross-session ring when that setting is on, and the
- * per-session resets.
- *
- * The refs themselves stay with the composer (the key handlers read them at
- * event time); this hook owns the effects that fill and reset them.
+ * The composer's prompt history, with a separately retained session log so
+ * turning off cross-session recall never depends on the visible node window.
  *
  * @module dsh-next-prompt/client/useHistory
  */
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
+import { observeSubmission } from './outcomes.ts'
 import type { PromptMessage } from './nodes.ts'
-import type { BrowseState } from './browse.ts'
-import { RESET_BROWSE } from './browse.ts'
-import { foldHistory, loadRing, saveRing } from './historyRing.ts'
+import { RESET_BROWSE, type BrowseState } from './browse.ts'
+import { foldHistory, loadRing, RING_CAP, saveRing } from './historyRing.ts'
 import { getPrefs, subscribePrefs } from './prefs.ts'
 
 /** What the composer hands the hook. */
@@ -21,6 +17,8 @@ export interface HistoryInput {
   readonly sessionId: string
   /** User messages to fold in (the session's own log). */
   readonly messages: readonly PromptMessage[]
+  /** Only a confirmed empty session can treat its first loaded message as a send. */
+  readonly newSession: boolean
   /** The history list (oldest → newest); the composer owns the ref. */
   readonly historyRef: { current: string[] }
   /** User-node seqs already folded (append-once dedup). */
@@ -29,57 +27,89 @@ export interface HistoryInput {
   readonly browseRef: { current: BrowseState }
 }
 
-/**
- * Keep the history list fed and session-scoped.
- * @param input - session identity, the message batch, and the owned refs.
- */
-export function useHistory(input: HistoryInput): void {
-  const { sessionId, messages, historyRef, seenRef, browseRef } = input
+/** Rebuild after a mode change or a history backfill, keeping prior ring order. */
+function rebuild(messages: readonly PromptMessage[], seen: Set<number>, ring?: string[]): string[] {
+  const history: string[] = []
+  seen.clear()
+  foldHistory({ messages, seen, history, globalOn: ring !== undefined })
+  if (ring === undefined) return history
 
-  // Seed the ring once on mount when the option is on.
-  useEffect(() => {
-    if (getPrefs().globalHistory && historyRef.current.length === 0) {
-      historyRef.current = loadRing()
-    }
-  }, [historyRef])
+  // A newly loaded older page belongs before the next known prompt, even
+  // when that prompt came from storage. Both inputs are capped at 200.
+  const merged = ring.slice()
+  let before = merged.length
+  for (const text of history.reverse()) {
+    const index = merged.indexOf(text)
+    if (index >= 0) before = index
+    else merged.splice(before, 0, text)
+  }
+  const next = merged.slice(-RING_CAP)
+  if (next.length === ring.length && next.every((text, index) => text === ring[index])) return ring
+  saveRing(next)
+  return next
+}
 
-  // Session switch: with global history the ring persists (only the transient
-  // browse state resets); otherwise a fresh per-session history.
+/** Keep the history list fed and session-scoped. */
+export function useHistory(input: HistoryInput): { current: number | undefined } {
+  const { sessionId, messages, newSession, historyRef, seenRef, browseRef } = input
+  const session = useRef<PromptMessage[]>([])
+  const startedEmpty = useRef(false)
+  const pendingLearning = useRef<number | undefined>(undefined)
+
   useEffect(() => {
+    let globalOn = getPrefs().globalHistory
+    if (globalOn) historyRef.current = loadRing()
+    return subscribePrefs(() => {
+      if (!getPrefs().personalize) pendingLearning.current = undefined
+      const next = getPrefs().globalHistory
+      if (globalOn === next) return
+      globalOn = next
+      browseRef.current = RESET_BROWSE
+      historyRef.current = rebuild(session.current, seenRef.current, globalOn ? loadRing() : undefined)
+    })
+  }, [historyRef, seenRef, browseRef])
+
+  useEffect(() => {
+    session.current = []
+    startedEmpty.current = false
+    pendingLearning.current = undefined
     if (!getPrefs().globalHistory) historyRef.current = []
     seenRef.current = new Set()
     browseRef.current = RESET_BROWSE
   }, [sessionId, historyRef, seenRef, browseRef])
 
-  // The cross-session switch is live, but only its own transitions act: every
-  // setPref (an accepted prediction flipping showHint, a temperature change in
-  // the trace panel) reaches this listener too, and rebuilding the list from
-  // `messages` would drop entries whose nodes already slid out of the window.
   useEffect(() => {
-    let was = getPrefs().globalHistory
-    return subscribePrefs(() => {
-      const on = getPrefs().globalHistory
-      if (on === was) return
-      was = on
-      if (!on) return
-      // Turning it on: merge the stored ring under this session's own entries.
-      // Turning it off keeps the list as-is — which entries came from other
-      // sessions is no longer knowable, and the next session switch clears it.
-      const ring = loadRing()
-      if (ring.length === 0) return
-      const merged = [...ring]
-      for (const entry of historyRef.current) if (!merged.includes(entry)) merged.push(entry)
-      historyRef.current = merged
-      saveRing(merged)
-    })
-  }, [historyRef])
-
-  // Fold newly arrived user messages into the history (the window slides; the
-  // append-only list survives it). With global history, dedup against the whole
-  // ring and persist it after every append.
-  useEffect(() => {
+    if (newSession && messages.length === 0) startedEmpty.current = true
+    const seen = seenRef.current
+    const fresh = messages.filter(message => !seen.has(message.seq))
+    if (fresh.length === 0) return
     const globalOn = getPrefs().globalHistory
-    foldHistory({ messages, seen: seenRef.current, history: historyRef.current, globalOn })
-    if (globalOn) saveRing(historyRef.current)
-  }, [messages, historyRef, seenRef])
+    const previous = historyRef.current
+    const lastSeq = session.current.at(-1)?.seq
+    // Backfills never count. Retention describes the first send after insertion,
+    // while the model can label only the latest send before the next reply.
+    if (lastSeq !== undefined || startedEmpty.current) {
+      let first: PromptMessage | undefined
+      let last: PromptMessage | undefined
+      for (const message of fresh) {
+        if (lastSeq !== undefined && message.seq <= lastSeq) continue
+        if (!first || message.seq < first.seq) first = message
+        if (!last || message.seq > last.seq) last = message
+      }
+      if (first && last) {
+        observeSubmission(sessionId, first.text ?? '')
+        pendingLearning.current = getPrefs().personalize && last.text ? last.seq : undefined
+      }
+    }
+    session.current.push(...fresh)
+    if (lastSeq === undefined || fresh.some(message => message.seq < lastSeq)) {
+      session.current.sort((a, b) => a.seq - b.seq)
+      historyRef.current = rebuild(session.current, seen, globalOn ? previous : undefined)
+      if (historyRef.current !== previous) browseRef.current = RESET_BROWSE
+      return
+    }
+    const changed = foldHistory({ messages: fresh, seen, history: previous, globalOn })
+    if (globalOn && changed) saveRing(previous)
+  }, [sessionId, messages, newSession, historyRef, seenRef, browseRef])
+  return pendingLearning
 }

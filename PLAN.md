@@ -1,10 +1,9 @@
 # dsh-next-prompt — 实施计划
 
-DSH Web 插件：输入框的「下一句预测」+「bash 风格历史召回」+「终端式剪贴板」。三套模块彼此独立：
+DSH Web 插件为输入框提供「下一句预测」和「bash 风格历史召回」。两个模块彼此独立。
 
 - **预测管线**（`predict.ts` / `usePredict.ts` / `contextSelector.ts` / `overlay.ts`）：只做预测，不碰历史与剪贴板。
 - **历史召回**（`browse.ts` / `useBrowse.ts` / `useHistory.ts` / `historyRing.ts`）：移植自 `dsh-prompt-history`（该插件已删除），只依赖节点里的用户消息文本。
-- **剪贴板**（`useClipboard.ts` / `feedback.ts`）：右键粘贴、选区复制工具栏、引用插入。原插件里的「侧聊追问」按钮未移植。
 
 ## 1. 目标
 
@@ -88,7 +87,7 @@ dsh-next-prompt/
 
 - 触发：回合结束边沿（订阅会话 `running` 翻转）、输入框聚焦且为空、手动快捷键；
 - 禁止：回合进行中、有审批挂起、已忽略的上下文；
-- **零轮询**：布局变化用 `ResizeObserver` + `resize`/`scroll`/`selectionchange` 事件；
+- **零轮询**：布局变化用 `ResizeObserver` + `resize`/`scroll` 事件；
 - 所有模块级资源在 `ctx.effect` 清理中释放（observer / listener / 浮层 / 定时器）。
 
 ## 5. 执行步骤

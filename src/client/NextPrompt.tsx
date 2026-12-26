@@ -13,25 +13,20 @@ import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { InputState } from '@deepseek-ai/dsh-client-ui-conversation/client'
 // Type-only: the ui-session merge (useSession/sessionId) on DSH >= 0.2 layouts.
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
-import { COMPOSER_CARD, isEditorTarget } from './editor.ts'
-import { DIALOG_SURFACE } from './overlay.ts'
+import { COMPOSER_CARD, composerLocked, editorHost, isEditorTarget } from './editor.ts'
+import { DIALOG_SURFACE, openTrace } from './overlay.ts'
 import { getActiveBridge } from './predict.ts'
 import { createPredictionContextReader, EMPTY_PREDICTION_CONTEXT } from './contextSelector.ts'
 import { getPrefs, subscribePrefs } from './prefs.ts'
 import { usePredict, type LiveComposer } from './usePredict.ts'
-import { setSessionId } from './tracePanel.ts'
-import { promptMessage, rawNodes, type PromptMessage } from './nodes.ts'
+import { bindPanelComposer, setSessionId } from './tracePanel.ts'
+import { createHistoryReader, EMPTY_HISTORY } from './historySelector.ts'
 import { RESET_BROWSE, type BrowseState } from './browse.ts'
 import { useBrowse } from './useBrowse.ts'
 import { useHistory } from './useHistory.ts'
-import { useClipboard } from './useClipboard.ts'
 
 /** Full props of the composer entry: framework standard kit. */
 export type NextPromptProps = PropsRuntime<'conversation.input.right'>
-
-/** The suggestion menu (slash/at) renders a listbox inside the card while open. */
-const OPEN_MENU = '[role="listbox"]'
-
 
 /** A snapshot shape any DSH generation may hand over. */
 interface ChatLike {
@@ -40,6 +35,10 @@ interface ChatLike {
   nodes?: unknown
   removed?: boolean
   running?: boolean
+  pendingSubmissions?: readonly unknown[]
+  openState?: string
+  blank?: boolean
+  awaitingFirstTurn?: boolean
 }
 
 /** A selector hook shape. */
@@ -48,55 +47,19 @@ type SelectorHook = <Selected>(select: (snapshot: ChatLike) => Selected) => Sele
 const selectDraft = (snapshot: InputState): string => snapshot.draft
 const selectPhase = (snapshot: InputState): string => snapshot.phase
 const selectRemoved = (snapshot: ChatLike): boolean => snapshot.removed ?? false
+const selectNewSession = (snapshot: ChatLike): boolean =>
+  snapshot.awaitingFirstTurn === true || (snapshot.openState === 'open' && snapshot.blank === true)
 const selectRunning = (snapshot: ChatLike): boolean => snapshot.running ?? false
+const selectBusyInput = (snapshot: InputState): boolean =>
+  !!snapshot.attachmentIds?.length || !!snapshot.queue?.length
+const selectBusySession = (snapshot: ChatLike): boolean =>
+  !!snapshot.pendingSubmissions?.length || (snapshot.openState !== undefined && snapshot.openState !== 'open')
 const getEnabled = (): boolean => getPrefs().enabled
 const getVisible = (): boolean => typeof document === 'undefined' || !document.hidden
 const subscribeVisibility = (listener: () => void): (() => void) => {
   if (typeof document === 'undefined') return () => {}
   document.addEventListener('visibilitychange', listener)
   return () => { document.removeEventListener('visibilitychange', listener) }
-}
-
-/**
- * Map the ordered nodes onto the prompts ↑/↓ can recall.
- *
- * Only the user's own turns are history: the composer recalls what was typed,
- * never what the model answered. `promptMessage` normalizes every node
- * generation (old `{kind,seq,content}` and 2.0.x `data.content`) and drops the
- * ones that carry no text.
- * @param nodes - conversation nodes in order.
- * @returns the recallable prompts, oldest → newest.
- */
-function historyMessagesOf(nodes: readonly unknown[]): readonly PromptMessage[] {
-  const out: PromptMessage[] = []
-  for (const node of nodes) {
-    const message = promptMessage(node)
-    if (message !== null) out.push(message)
-  }
-  return out
-}
-
-/** Shared empty value: no history nodes in this snapshot. */
-const EMPTY_HISTORY_NODES: readonly unknown[] = Object.freeze([])
-
-/**
- * One reference-stable node reader per mounted composer.
- *
- * The composer re-renders on every streamed token, so a selector that built a
- * fresh array each call would re-run the history fold effects for nothing.
- * This keeps the previous array while the node identities are unchanged. The
- * state lives on the instance, not the module: two composers (a future side
- * chat, for instance) must not thrash each other's memo.
- * @returns the selector plus its stable identity.
- */
-function createHistoryNodeReader(): (snapshot: ChatLike) => readonly unknown[] {
-  let last: readonly unknown[] = EMPTY_HISTORY_NODES
-  return (snapshot) => {
-    const nodes = rawNodes(snapshot)
-    if (nodes.length === last.length && nodes.every((node, index) => node === last[index])) return last
-    last = nodes
-    return nodes
-  }
 }
 
 /**
@@ -114,11 +77,26 @@ export function NextPrompt(props: NextPromptProps): null {
   const draft = useInput(selectDraft)
   const phase = useInput(selectPhase)
   const removed = sessionHook?.(selectRemoved) ?? false
+  const newSession = sessionHook?.(selectNewSession) ?? false
   const running = sessionHook?.(selectRunning) ?? false
+  const sessionRoute = props.useProjection?.('modelSelection')?.next ?? null
+  // The host can reserve an empty composer for a retry, queue or attachment.
+  // Keep each selector unconditional so blocked-state changes preserve hook order.
+  const busyInput = useInput(selectBusyInput)
+  const busySession = sessionHook?.(selectBusySession) ?? false
+  const denied = props.useAccess?.('session/prompt') === false
+  const continuation = props.useProjection?.('conversationContinuation')
+  const pendingHuman = props.useProjection?.('inbox', inbox =>
+    inbox?.['next-step']?.some(message =>
+      typeof message === 'object' && message !== null && 'source' in message
+      && typeof message.source === 'object' && message.source !== null && 'kind' in message.source
+      && message.source.kind === 'user') ?? false)
+  const blocked = busyInput || busySession || denied || continuation != null || pendingHuman === true
   const enabled = useSyncExternalStore(subscribePrefs, getEnabled, getEnabled)
   const visible = useSyncExternalStore(subscribeVisibility, getVisible, getVisible)
   const reader = useMemo(() => createPredictionContextReader(), [sessionId])
-  const active = enabled && visible && draft === '' && phase === 'plain' && !removed && !running
+  const available = enabled && visible && phase === 'plain' && !removed && !running && !blocked
+  const active = available && draft === ''
   // The selector remains installed while gated, but only remembers the newest
   // snapshot. Streamed tokens then select the same EMPTY object without walking
   // history. The selector changes when a gate opens and reads the settled state.
@@ -126,11 +104,13 @@ export function NextPrompt(props: NextPromptProps): null {
   const context = nodesHook?.(selectContext) ?? EMPTY_PREDICTION_CONTEXT
   const turns = context.turns
 
-  const liveRef = useRef<LiveComposer>({ draft, phase, removed, inputActions })
-  liveRef.current = { draft, phase, removed, inputActions }
+  const liveRef = useRef<LiveComposer>({ sessionId, draft, phase, removed, blocked, inputActions })
+  liveRef.current = { sessionId, draft, phase, removed, blocked, inputActions }
   // The panel is a body-level popover and cannot read slot props; it needs this
   // id to resolve the session route for its effort dropdown.
-  setSessionId(sessionId)
+  useEffect(() => {
+    if (editorHost(sessionId)) setSessionId(sessionId)
+  }, [sessionId, sessionRoute?.provider, sessionRoute?.model])
 
   // ---- ↑/↓ prompt history ----
   /** Submitted prompt texts, oldest → newest (per session; append-only). */
@@ -142,14 +122,10 @@ export function NextPrompt(props: NextPromptProps): null {
   // the prediction one: the predictor deliberately remembers the snapshot
   // without walking it while gated, whereas the history list has to be
   // materialized to be recallable at all.
-  const readHistoryNodes = useMemo(() => createHistoryNodeReader(), [sessionId])
-  const historyNodes = nodesHook?.(readHistoryNodes) ?? EMPTY_HISTORY_NODES
-  const historyMessages = useMemo(() => historyMessagesOf(historyNodes), [historyNodes])
-  useHistory({ sessionId, messages: historyMessages, historyRef, seenRef, browseRef })
+  const readHistory = useMemo(() => createHistoryReader(), [sessionId])
+  const historyMessages = nodesHook?.(readHistory) ?? EMPTY_HISTORY
+  const pendingLearning = useHistory({ sessionId, messages: historyMessages, newSession, historyRef, seenRef, browseRef })
   const browsing = useBrowse({ liveRef, historyRef, browseRef })
-  // Clipboard: right-click paste, the two copy-on-select modes, the selection
-  // toolbar with 复制 / 引用.
-  useClipboard({ liveRef })
 
   // Any draft change that is not our own history write ends the browse session
   // (bash drops the recalled line when you edit it).
@@ -160,24 +136,35 @@ export function NextPrompt(props: NextPromptProps): null {
 
   const predict = usePredict({
     sessionId,
+    sessionRoute,
     liveRef,
     draft,
     phase,
+    blocked,
     turnsLength: turns.length,
     turns,
     readContext: reader.read,
+    pendingLearning,
     sessionRunning: running,
     ...(context.assistantShape === undefined ? {} : { assistantShape: context.assistantShape }),
   })
 
-  // The key chain: →/Tab accepts from anywhere except another text field, Esc
-  // dismisses just as widely, Ctrl/Cmd+Shift+Space predicts now, and ↑/↓ recall
-  // prompts (last, so prediction and completion always win the key). Capture
-  // phase, installed once. The right arrow is the key people actually reach
-  // for, so both verdicts hang off it and neither may depend on where focus
-  // wandered.
-  const apiRef = useRef({ predict, liveRef, browsing })
-  apiRef.current = { predict, liveRef, browsing }
+  // The editor and an unfocused page may accept suggestions. Other controls
+  // keep native Tab, arrow and Escape handling, even inside the composer card.
+  const apiRef = useRef({ predict, liveRef, browsing, running })
+  apiRef.current = { predict, liveRef, browsing, running }
+  const hasDraft = draft !== ''
+  useEffect(() => bindPanelComposer(sessionId, {
+    // Read the settled reply lazily. A draft suspends the automatic selector
+    // but it must not disable an explicit refresh in the panel.
+    get canRequest() { return available && reader.read().turns.at(-1)?.role === 'assistant' },
+    get draft() { return apiRef.current.liveRef.current.draft },
+    running,
+    suggestion: () => hasDraft ? apiRef.current.predict.panelSuggestion() : apiRef.current.predict.suggestion(),
+    refreshing: () => apiRef.current.predict.refreshing(),
+    acceptedSuggestion: () => apiRef.current.predict.acceptedSuggestion(),
+    requestNow: () => apiRef.current.predict.requestNow(),
+  }), [sessionId, available, hasDraft, running, reader, turns])
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       const acceptKey = event.key === 'ArrowRight' || event.key === 'Tab'
@@ -189,48 +176,35 @@ export function NextPrompt(props: NextPromptProps): null {
       const arrowKey = event.key === 'ArrowUp' || event.key === 'ArrowDown'
       // Normal typing never needs menu, focus or editor DOM inspection.
       if (!verdictKey && !manualKey && !arrowKey) return
-      const { predict: controls, liveRef: live, browsing: browse } = apiRef.current
-
-      if (!arrowKey) {
-        if (!getPrefs().enabled) return
-        // The prediction belongs to the composer even when the caret wandered
-        // off (clicking around the page is normal while reading a suggestion).
-        // Both verdicts are decided here, before the composer-target gate below:
-        // a dismissal that only works while the caret happens to sit in the
-        // editor is a dismissal that silently never gets recorded.
-        //
-        // The suggestion menu owns ←/→ and Esc while it is open, wherever focus
-        // is.
-        const menuOpen = document.querySelector(OPEN_MENU) !== null
-        if (verdictKey && !menuOpen
-          && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
-          && !event.isComposing && !event.repeat
-          && controls.visible() && (event.key === 'Escape' || live.current.draft === '')) {
-          const active = document.activeElement
-          const otherField = active instanceof HTMLElement
-            && active !== document.body
-            && active.closest(COMPOSER_CARD) === null
-            && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)
-          // A modal owns Esc and the arrows while it has the focus; a stray
-          // ghost must not eat the key that closes it.
-          const inDialog = active instanceof Element
-            && active.closest(DIALOG_SURFACE) !== null
-          if (!otherField && !inDialog) {
-            event.preventDefault()
-            event.stopPropagation()
-            if (acceptKey) controls.accept(event.key)
-            else controls.dismiss()
-            return
-          }
-        }
-      }
-      if (!isEditorTarget(event.target)) return
-      const card = (event.target as Element).closest(COMPOSER_CARD)
-      if (card === null) return
-      // IME composition stays native; the suggestion menu owns the keys.
+      // Some IMEs send their final key with isComposing=false and keyCode=229.
       if (event.isComposing || event.keyCode === 229) return
-      if (card.querySelector(OPEN_MENU) !== null) return
-      if (live.current.phase === 'adjudicating' || live.current.phase === 'submitting' || live.current.removed) return
+      const { predict: controls, liveRef: live, browsing: browse } = apiRef.current
+      if (composerLocked(live.current)) return
+
+      if (!arrowKey && (!getPrefs().enabled || live.current.blocked)) return
+      const host = editorHost(live.current.sessionId)
+      if (host === null) return
+      const card = host.closest(COMPOSER_CARD)
+      if (!card || card.querySelector('[data-trigger-menu]') || card.querySelector('[role="listbox"]')) return
+      if (verdictKey) {
+        if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return
+        // Opening the trace can leave focus in the composer. Its Escape closes
+        // just the panel, and its controls own their Tab and arrow keys.
+        if (event.key === 'Escape' && document.querySelector('.dsh-np-trace') !== null) return
+        const active = document.activeElement
+        if (active?.closest(`${DIALOG_SURFACE}, .dsh-np-trace`)) return
+        if (active && active !== document.body && active !== host) return
+        if (acceptKey) {
+          if (live.current.draft !== '' || !controls.accept(event.key)) return
+        } else {
+          if (!controls.visible()) return
+          controls.dismiss()
+        }
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+      if (!isEditorTarget(event.target) || document.activeElement !== host) return
 
       // ↑/↓: prefix search (non-empty draft) or plain browse, restoring the
       // pending line at the bottom edge.
@@ -242,19 +216,14 @@ export function NextPrompt(props: NextPromptProps): null {
 
       // Ctrl/Cmd+Shift+Space: predict now.
       if (manualKey) {
-        if (live.current.draft !== '' || live.current.phase !== 'plain' || live.current.removed) return
+        if (event.repeat || apiRef.current.running || live.current.phase !== 'plain') return
+        if (live.current.draft !== '' && live.current.sessionId) {
+          setSessionId(live.current.sessionId)
+          openTrace()
+        }
         event.preventDefault()
         event.stopPropagation()
         controls.requestNow()
-        return
-      }
-
-      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-        // Escape is already decided above, for every focus location at once.
-        if ((event.key === 'ArrowRight' || event.key === 'Tab') && live.current.draft === '' && controls.accept(event.key)) {
-          event.preventDefault()
-          event.stopPropagation()
-        }
       }
     }
     document.addEventListener('keydown', onKeyDown, true)

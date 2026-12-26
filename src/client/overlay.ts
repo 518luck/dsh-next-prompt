@@ -10,13 +10,14 @@
  *
  * @module dsh-next-prompt/client/overlay
  */
-import { COMPOSER_CARD, editorHost, editorText } from './editor.ts'
+import { COMPOSER_CARD, composerCard, editorHost, editorText } from './editor.ts'
 import { getActiveBridge, subscribeActiveBridge, type PredictStatus } from './predict.ts'
 import {
-  currentSessionId, ensurePanel, forgetPanel, getRouteChoice, loadChoices, resolveRoute,
+  ensurePanel, forgetPanel, loadPanelRoutes,
   refreshPanel, setPanelRenderer, suspendPanel, updatePanel,
 } from './tracePanel.ts'
 import { paintPanel } from './tracePanelView.ts'
+import { panelStyles } from './panelStyles.ts'
 import { getPrefs, setPref, subscribePrefs } from './prefs.ts'
 import { T } from './i18n.ts'
 import { frameTask } from './frameTask.ts'
@@ -77,6 +78,7 @@ let grown: { host: HTMLElement; prev: string; resting: number } | null = null
 let layoutObserver: ResizeObserver | null = null
 /** Document-level listeners registered by {@link installStyle}, for disposal. */
 let installed = false
+let openSettings: (() => boolean) | undefined
 
 /** One painted suggestion. */
 interface Painted {
@@ -94,8 +96,6 @@ interface Painted {
 
 /** The popover element, or null when closed. */
 let traceNode: HTMLDivElement | null = null
-/** The latest host status, retained while the panel is closed. */
-let traceStatus: PredictStatus | null = null
 let traceIterator: AsyncIterator<PredictStatus> | null = null
 /** Cancels the in-flight subscription when the panel closes. */
 let traceAbort: AbortController | null = null
@@ -111,16 +111,9 @@ let traceDisposers: Array<() => void> = []
  * actually does.
  */
 export function markAccepted(): void {
+  if (traceNode !== null) closeTrace()
   if (!getPrefs().showHint) return
   setPref('showHint', false)
-}
-
-/** Repaint the trace popover from the latest status. */
-function paintTrace(): void {
-  if (traceNode === null) return
-  updatePanel(traceStatus)
-  // The panel has a fixed size, so its position is settled at open time; only
-  // a viewport change needs to move it (handled by onViewportChange).
 }
 
 /** Toggle the trace popover next to the composer. */
@@ -131,22 +124,18 @@ function toggleTrace(): void {
     return
   }
   const el = ensurePanel()
-  setPanelRenderer(paintPanel)
+  setPanelRenderer(host => paintPanel(host, () => {
+    if (!openSettings?.()) return false
+    closeTrace()
+    return true
+  }))
   el.className = 'dsh-np-trace'
   document.body.appendChild(el)
   traceNode = el
+  // The compact view and its trace have different heights.
+  const size = new ResizeObserver(() => { if (traceNode === el) scheduleLayout(false) })
+  size.observe(el)
   placeTrace(el)
-  // The panel needs the route's tiers before any prediction has run: resolve
-  // them now (and again whenever the model dropdown changes).
-  const route = getRouteChoice()
-  // Empty provider/model means "follow the session": the host resolves it from
-  // the session id, so the panel still shows the real tiers before any run.
-  void resolveRoute(
-    route.provider ?? '',
-    route.model ?? '',
-    currentSessionId() || (traceStatus?.sessionId ?? ''),
-  )
-  void loadChoices()
   refreshPanel()
   // Outside click and Escape both close the popover and its subscription.
   // Registered here (not at module load) so it lives exactly as
@@ -157,12 +146,13 @@ function toggleTrace(): void {
     closeTrace()
   }
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape') return
+    if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
     closeTrace()
   }
   document.addEventListener('pointerdown', onPointerDown, true)
   document.addEventListener('keydown', onKeyDown, true)
   traceDisposers = [
+    () => size.disconnect(),
     () => { document.removeEventListener('pointerdown', onPointerDown, true) },
     () => { document.removeEventListener('keydown', onKeyDown, true) },
   ]
@@ -179,13 +169,14 @@ function toggleTrace(): void {
  */
 function placeTrace(el: HTMLDivElement): void {
   const GAP = 8
-  const button = document.querySelector<HTMLElement>('.dsh-np-trace-trigger')
+  const button = composerCard(el.dataset.npSession)?.querySelector<HTMLElement>('.dsh-np-trace-trigger')
+    ?? document.querySelector<HTMLElement>('.dsh-np-trace-trigger')
   const anchor = button?.getBoundingClientRect()
-  const width = Math.min(480, window.innerWidth - 16)
+  const width = Math.min(370, window.innerWidth - 16)
   styleValue(el, 'width', `${width}px`)
   const height = el.offsetHeight || 240
   const left = anchor === undefined
-    ? 16
+    ? 8
     : Math.max(8, Math.min(anchor.left, window.innerWidth - width - 8))
   const above = anchor === undefined ? window.innerHeight - height - GAP : anchor.top - height - GAP
   const below = anchor === undefined ? 16 : anchor.bottom + GAP
@@ -198,10 +189,8 @@ function placeTrace(el: HTMLDivElement): void {
 function closeTrace(): void {
   for (const dispose of traceDisposers) dispose()
   traceDisposers = []
-  if (traceNode !== null) {
-    traceNode.remove()
-    traceNode = null
-  }
+  traceNode?.remove()
+  traceNode = null
   forgetPanel()
   stopTraceStream()
   if (node === null) {
@@ -225,8 +214,7 @@ function startTraceStream(): void {
       while (!abort.signal.aborted) {
         const frame = await iterator.next()
         if (frame.done || abort.signal.aborted || traceAbort !== abort || traceNode !== owner || document.hidden) break
-        traceStatus = frame.value
-        paintTrace()
+        updatePanel(frame.value)
       }
     } catch {
       // A broken stream leaves the last frame visible; opening again retries.
@@ -331,100 +319,7 @@ function ensureStyle(): void {
     `.${CLASS} .dsh-np-text{color:var(--dsw-alias-label-primary);opacity:.42;}`,
     `.${CLASS} .dsh-np-hint{color:var(--dsw-alias-label-primary);opacity:.3;}`,
     `.${CLASS}--clamp{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;}`,
-    `.dsh-np-trace-button{position:fixed;z-index:2147483002;cursor:pointer;`,
-    'border:1px solid var(--dsw-alias-border-l1);border-radius:5px;padding:0 6px;',
-    'font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary);',
-    'background:var(--dsw-alias-bg-layer-2);}',
-    '.dsh-np-trace-button:hover{background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);}',
-    // A FIXED box: the panel must never resize with its content, or opening it
-    // shoves the composer around while the trace streams in.
-    // One surface, like the harness's own panels: a solid menu background on
-    // the popover itself, and rows that differ only by spacing. Nesting a card
-    // inside a card on a translucent layer is what made the text unreadable.
-    '.dsh-np-trace{position:fixed;z-index:2147483001;box-sizing:border-box;',
-    'width:min(580px,calc(100vw - 24px));height:420px;display:flex;flex-direction:column;',
-    'padding:0;border-radius:12px;overflow:hidden;',
-    'background-color:var(--dsw-alias-bg-layer-2,#fff);',
-    'background-image:linear-gradient(var(--dsw-specific-menu,transparent),var(--dsw-specific-menu,transparent));',
-    'border:1px solid var(--dsw-alias-border-l1);',
-    'box-shadow:0 12px 32px rgba(0,0,0,.28);',
-    'color:var(--dsw-alias-label-primary);font:13px/1.6 system-ui,-apple-system,sans-serif;}',
-    '.dsh-np-tabs{display:flex;gap:20px;flex:0 0 auto;padding:0 16px;',
-    'border-bottom:1px solid var(--dsw-alias-border-l1);}',
-    '.dsh-np-tab{border:0;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;',
-    'font:inherit;font-size:13px;line-height:1.5;padding:11px 0;position:relative;}',
-    '.dsh-np-tab:hover{color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-tab--on{color:var(--dsw-alias-label-primary);font-weight:600;}',
-    '.dsh-np-tab--on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;',
-    'background:var(--dsw-alias-label-primary);border-radius:2px 2px 0 0;}',
-    '.dsh-np-enable{margin-left:auto;align-self:center;}',
-    '.dsh-np-toggle{display:inline-flex;align-items:center;gap:6px;',
-    'flex-shrink:0;padding:4px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;',
-    'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1.5;cursor:pointer;}',
-    '.dsh-np-toggle::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-label-tertiary);}',
-    '.dsh-np-toggle[aria-checked="true"]::before{background:#22c55e;}',
-    '.dsh-np-toggle:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-label-tertiary);}',
-    '.dsh-np-toggle:focus-visible{outline:2px solid var(--dsw-alias-label-tertiary);outline-offset:2px;}',
-    '.dsh-np-panel-body{flex:1 1 auto;min-height:0;overflow-y:auto;',
-    'padding:14px 16px 16px;display:flex;flex-direction:column;gap:14px;}',
-    '.dsh-np-panel-body>*{flex-shrink:0;}',
-    '.dsh-np-group{display:flex;flex-direction:column;gap:8px;}',
-    '.dsh-np-preference{display:flex;flex-direction:column;gap:6px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l1);}',
-    '.dsh-np-preference-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:28px;}',
-    '.dsh-np-preference-title{font-size:13px;font-weight:500;color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-group-title{font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary);margin:0;}',
-    '.dsh-np-trace .dsh-np-row{display:flex;align-items:center;gap:12px;margin:0;font-size:13px;line-height:1.5;min-height:28px;}',
-    '.dsh-np-row-name{flex:0 0 84px;color:var(--dsw-alias-label-secondary);white-space:nowrap;}',
-    '.dsh-np-value{flex:1 1 auto;min-width:0;color:var(--dsw-alias-label-primary);',
-    'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums;}',
-    '.dsh-np-select{flex:1 1 auto;min-width:0;height:30px;border:1px solid var(--dsw-alias-border-l1);',
-    'border-radius:7px;padding:0 8px;font:13px/1.4 inherit;cursor:pointer;',
-    'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-select:hover{border-color:var(--dsw-alias-label-tertiary);}',
-    '.dsh-np-badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;',
-    'font-size:12px;line-height:1.6;font-weight:500;}',
-    '.dsh-np-badge--on{background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-badge--off{background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-secondary);}',
-    '.dsh-np-badge--idle{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-tertiary);}',
-    '.dsh-np-details{font-size:12px;color:var(--dsw-alias-label-secondary);}',
-    '.dsh-np-details summary{cursor:pointer;padding:4px 0;color:var(--dsw-alias-label-secondary);}',
-    '.dsh-np-details summary:hover{color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-pre{margin:6px 0 0;padding:10px 12px;max-height:200px;overflow:auto;white-space:pre-wrap;',
-    'word-break:break-word;background:var(--dsw-alias-bg-layer-2);border-radius:7px;',
-    'font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-trace .dsh-np-note{margin:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-tertiary);}',
-    '.dsh-np-run{padding-top:14px;border-top:1px solid var(--dsw-alias-border-l1);}',
-    '.dsh-np-run-head{display:flex;align-items:center;justify-content:space-between;gap:12px;}',
-    '.dsh-np-trace .dsh-np-prediction-text{margin:0;padding:10px 12px;border-radius:8px;',
-    'border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);',
-    'font-size:13px;line-height:1.65;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;overflow-wrap:anywhere;}',
-    '.dsh-np-trace .dsh-np-prediction-text--ready{font-size:14px;font-weight:500;color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-run-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;',
-    'font-size:11px;line-height:1.5;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere;}',
-    '.dsh-np-advanced{border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px;}',
-    '.dsh-np-advanced>summary{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary);cursor:pointer;}',
-    '.dsh-np-advanced>summary:hover{color:var(--dsw-alias-label-primary);}',
-    '.dsh-np-advanced-body{display:flex;flex-direction:column;gap:14px;padding-top:12px;}',
-    '.dsh-np-advanced-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}',
-    '.dsh-np-trace .dsh-np-advanced-options .dsh-np-row{flex-direction:column;align-items:stretch;gap:5px;}',
-    '.dsh-np-advanced-options .dsh-np-row-name{flex:0 0 auto;font-size:12px;}',
-    '.dsh-np-advanced-options .dsh-np-select{flex:none;width:100%;}',
-    '.dsh-np-row--stack{align-items:flex-start;}',
-    '.dsh-np-row--stack .dsh-np-row-name{padding-top:7px;}',
-    '.dsh-np-prompt-block{display:flex;flex-direction:column;gap:6px;margin-top:4px;align-self:stretch;width:100%;}',
-    '.dsh-np-prompt-head{display:flex;align-items:center;gap:8px;}',
-    '.dsh-np-prompt{width:100%;box-sizing:border-box;min-height:190px;resize:vertical;',
-    'border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:8px 10px;',
-    'font:11.5px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;',
-    'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);',
-    'white-space:pre-wrap;overflow-wrap:break-word;overflow:auto;tab-size:2;}',
-    '.dsh-np-prompt:focus{outline:none;border-color:var(--dsw-alias-label-tertiary);}',
-    '.dsh-np-reset{margin-left:auto;padding:3px 10px;border:1px solid var(--dsw-alias-border-l1);',
-    'border-radius:6px;background:transparent;cursor:pointer;font:inherit;font-size:12px;line-height:1.5;',
-    'color:var(--dsw-alias-label-secondary);}',
-    '.dsh-np-reset:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-label-tertiary);}',
-    // The trace trigger: an icon button in the composer's tool row. It turns for
-    // exactly as long as a prediction is running.
+    panelStyles,
     '.dsh-np-trace-trigger{display:inline-flex;align-items:center;justify-content:center;',
     'width:28px;height:28px;padding:0;border:0 !important;border-radius:7px;',
     'background:transparent !important;box-shadow:none !important;',
@@ -449,16 +344,6 @@ function ensureStyle(): void {
     '@keyframes dsh-np-gear-ccw{to{transform:rotate(-360deg)}}',
     '@media (prefers-reduced-motion:reduce){',
     '.dsh-np-trace-trigger .dsh-np-gear,.dsh-np-trace-trigger .dsh-np-gear *{animation:none !important;}}',
-    '.dsh-np-trace-head{display:flex;align-items:center;gap:8px;flex:0 0 auto;',
-    'font-size:12px;color:var(--dsw-alias-label-tertiary);margin-bottom:10px;',
-    'padding-bottom:8px;border-bottom:1px solid var(--dsw-alias-border-l1);',
-    'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-    '.dsh-np-trace-line{display:flex;gap:10px;padding:3px 0;',
-    'font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;}',
-    '.dsh-np-trace-time{flex:0 0 42px;text-align:right;color:var(--dsw-alias-label-tertiary);',
-    'font-variant-numeric:tabular-nums;}',
-    '.dsh-np-trace-text{flex:1 1 auto;min-width:0;color:var(--dsw-alias-label-primary);',
-    'white-space:pre-wrap;word-break:break-word;}',
     `[data-composer-card].${CLASS}-active [data-composer-placeholder],`,
     `[data-composer-card].${CLASS}-active [class*="placeholder"]{visibility:hidden !important;}`,
   ].join('')
@@ -479,7 +364,8 @@ function ensureStyle(): void {
  * Install the overlay stylesheet and the layout listeners. Called once from the
  * plugin body so the placeholder rule exists before the first prediction.
  */
-export function installStyle(): void {
+export function installStyle(navigate?: () => boolean): void {
+  openSettings = navigate
   ensureStyle()
   if (installed) return
   installed = true
@@ -488,6 +374,8 @@ export function installStyle(): void {
   document.addEventListener('visibilitychange', onVisibilityChange)
   bridgeDisposer = subscribeActiveBridge(() => {
     stopTraceStream()
+    updatePanel(null)
+    loadPanelRoutes()
     startTraceStream()
   })
   // A visible suggestion must re-evaluate the hint the moment showHint flips:
@@ -531,12 +419,13 @@ function onVisibilityChange(): void {
 }
 
 /** Is a suggestion currently on screen? */
-export function suggestionVisible(): boolean {
-  return node !== null
+export function suggestionVisible(host?: HTMLElement | null): boolean {
+  return node !== null && (host === undefined || current?.host === host)
 }
 
 /** Remove the overlay (idempotent). */
-export function hideSuggestion(): void {
+export function hideSuggestion(owner?: HTMLElement): void {
+  if (owner && current?.host !== owner) return
   stopTick()
   if (traceNode === null) layoutFrame.cancel()
   layoutNeedsMeasure = false
@@ -548,6 +437,7 @@ export function hideSuggestion(): void {
   if (node !== null) {
     node.remove()
     node = null
+    refreshPanel()
   }
   textNode = null
   hintNode = null
@@ -564,7 +454,7 @@ export function hideSuggestion(): void {
 function startTick(): void {
   if (layoutObserver !== null || document.hidden) return
   const observer = new ResizeObserver(() => { scheduleLayout(true) })
-  const card = document.querySelector<HTMLElement>(COMPOSER_CARD)
+  const card = current?.host.closest<HTMLElement>(COMPOSER_CARD) ?? null
   if (card !== null) observer.observe(card)
   if (current !== null) observer.observe(current.host)
   layoutObserver = observer
@@ -666,6 +556,7 @@ function paint(measure = true): boolean {
  */
 export function showPending(host: HTMLElement): boolean {
   if (editorText(host).trim() !== '') return false
+  if (current && current.host !== host) hideSuggestion()
   // Nothing is painted: the host's placeholder stays visible untouched.
   current = { text: '', hint: '', host, hidePlaceholder: false, pending: true }
   return true
@@ -698,6 +589,7 @@ export function showSuggestion(text: string, host: HTMLElement, options: ShowOpt
   }
   if (document.hidden) return false
   ensureStyle()
+  if (current && current.host !== host) hideSuggestion()
   const hidePlaceholder = options.hidePlaceholder !== false
   if (hidePlaceholder) hidePlaceholders(host)
   if (node === null) {
@@ -717,6 +609,7 @@ export function showSuggestion(text: string, host: HTMLElement, options: ShowOpt
     return false
   }
   startTick()
+  refreshPanel()
   return true
 }
 
@@ -727,6 +620,7 @@ export function showSuggestion(text: string, host: HTMLElement, options: ShowOpt
  * leave listeners, observers, intervals or overlays behind.
  */
 export function disposeOverlay(): void {
+  openSettings = undefined
   closeTrace()
   hideSuggestion()
   if (installed) {

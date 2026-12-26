@@ -1,23 +1,20 @@
 /**
- * Client-side preferences for dsh-next-prompt (minimal copy).
- *
- * A tiny observable store backed by localStorage: listeners subscribe via
- * {@link subscribePrefs}, snapshots stay reference-stable until {@link setPref}
- * replaces the object.
+ * Browser settings live in localStorage. Learning is a read-only projection of
+ * the current host's storageDomain stream and is never saved by this module.
  *
  * @module dsh-next-prompt/client/prefs
  */
 
-import { DEFAULT_PROMPT } from '../prompt.ts'
-
-/** Copy behavior on text selection. */
-export type CopyMode = 'toolbar' | 'auto'
+import { DEFAULT_SETTINGS, hintOverride, type PreferenceHints } from '../config.ts'
+import type { ReplyKind } from './learning.ts'
+import type { PredictBridge } from './predict.ts'
+import { sample, summarizeLearning, type LearningChange, type LearningFrame } from '../learningState.ts'
 
 /** The user-facing settings of this plugin. */
 export interface PluginPrefs {
   /**
    * Predict the user's next message when the composer is empty and the turn
-   * has ended, and ghost it. Costs one small model call per prediction.
+   * has ended, and ghost it. Long conversations can need extra summary calls.
    */
   enabled: boolean
   /** Show the accept hint next to the ghost until the first acceptance. */
@@ -29,44 +26,40 @@ export interface PluginPrefs {
    * an untouched profile still receives prompt updates from the plugin.
    */
   promptOverride: string
-  /**
-   * Append →/Esc decisions (with the transcript tail and the candidate) to
-   * the local log at ~/.dsh/dsh-next-prompt/metrics.jsonl. Local only, never
-   * uploaded; off means nothing is written.
-   */
+  /** Optional imported wording. Learned values remain in the host's storageDomain. */
+  preferenceHints: PreferenceHints | null
+  /** Local counters contain no message text by default. */
   metrics: boolean
+  /** Separately allow the host to save completed prediction inputs and suggestions. */
+  saveContexts: boolean
+  /** Host-managed fields. Never restored from browser storage. */
+  personalize: boolean
+  learningStatus: LearningFrame['status'] | 'failed'
   /** ↑/↓ recall the prompts submitted in this session. */
   promptHistory: boolean
   /** Keep one global prompt-history ring across sessions (localStorage). */
   globalHistory: boolean
-  /** Right-click on the composer editor pastes the clipboard directly. */
-  rightClickPaste: boolean
-  /**
-   * How a selection copies: 'toolbar' shows an explicit copy button above the
-   * selection (the safe default — nothing writes the system clipboard until
-   * the user clicks); 'auto' copies the selection directly (terminal-style,
-   * floods clipboard history).
-   */
-  copyMode: CopyMode
 }
 
 const STORAGE_KEY = 'dsh-next-prompt.prefs'
 /** Stored shape version. */
-const STORE_VERSION = 3
+const STORE_VERSION = 5
 const DEFAULTS: PluginPrefs = {
   enabled: true,
   // The accept hint is opt-in: the ghost should read as the composer's own
   // placeholder, not as plugin chrome.
   showHint: false,
-  temperature: 0.5,
+  temperature: DEFAULT_SETTINGS.temperature,
   promptOverride: '',
+  preferenceHints: null,
   // On by default because it is the only real signal this feature can be
   // judged by; it stays on this machine.
   metrics: true,
+  saveContexts: false,
+  personalize: false,
+  learningStatus: 'loading',
   promptHistory: true,
   globalHistory: false,
-  rightClickPaste: true,
-  copyMode: 'toolbar',
 }
 
 /** Current prefs; replaced on every setPref (stable snapshot identity). */
@@ -84,29 +77,6 @@ function num(value: unknown, fallback: number): number {
   return Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : fallback
 }
 
-/** Normalize one stored string. */
-function str(value: unknown, fallback: string): string {
-  return typeof value === 'string' ? value : fallback
-}
-
-/** Normalize one stored copy mode. */
-function copyModeOf(value: unknown, fallback: CopyMode): CopyMode {
-  return value === 'auto' || value === 'toolbar' ? value : fallback
-}
-
-/**
- * Carry an old "extra instruction" value into the full-override model.
- *
- * The old setting was appended to the built-in prompt; it is now a full
- * replacement, so the migrated value is the built-in prompt plus that text.
- * @param data - the stored preference object.
- * @returns the migrated override, or '' for the built-in prompt.
- */
-function migrateExtra(data: Record<string, unknown>): string {
-  const legacy = str(data.promptExtra, '').trim()
-  return legacy === '' ? '' : `${DEFAULT_PROMPT}\n\nAdditional instruction from the user:\n${legacy}`
-}
-
 /** Read the stored prefs, falling back to defaults on any problem. */
 function load(): PluginPrefs {
   try {
@@ -118,12 +88,15 @@ function load(): PluginPrefs {
       enabled: bool(data.enabled, DEFAULTS.enabled),
       showHint: bool(data.showHint, DEFAULTS.showHint),
       temperature: num(data.temperature, DEFAULTS.temperature),
-      promptOverride: str(data.promptOverride, migrateExtra(data)),
+      promptOverride: typeof data.promptOverride === 'string' ? data.promptOverride : '',
+      preferenceHints: hintOverride(data.preferenceHints),
       metrics: bool(data.metrics, DEFAULTS.metrics),
+      // Consent for the old decision excerpts does not cover full prediction records.
+      saveContexts: data.metrics !== false && data.saveContexts === true,
+      personalize: false,
+      learningStatus: 'loading',
       promptHistory: bool(data.promptHistory, DEFAULTS.promptHistory),
       globalHistory: bool(data.globalHistory, DEFAULTS.globalHistory),
-      rightClickPaste: bool(data.rightClickPaste, DEFAULTS.rightClickPaste),
-      copyMode: copyModeOf(data.copyMode, DEFAULTS.copyMode),
     }
   } catch {
     return { ...DEFAULTS }
@@ -133,7 +106,8 @@ function load(): PluginPrefs {
 /** Persist the current prefs. */
 function save(): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: STORE_VERSION, data: prefs }))
+    const { personalize: _enabled, learningStatus: _status, ...data } = prefs
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: STORE_VERSION, data }))
   } catch {
     // Storage unavailable: settings live for this page only.
   }
@@ -144,14 +118,20 @@ export function getPrefs(): PluginPrefs {
   return prefs
 }
 
-/**
- * Replace one preference and notify subscribers.
- * @param patch - the fields to change.
- */
-export function setPref<K extends keyof PluginPrefs>(key: K, value: PluginPrefs[K]): void {
+/** The learning switch changes only after the host confirms persistence. */
+export function setPref<K extends Exclude<keyof PluginPrefs, 'learningStatus'>>(key: K, value: PluginPrefs[K]): void {
   if (prefs[key] === value) return
+  if (key === 'personalize') {
+    sendLearning({ kind: 'enable', enabled: value === true })
+    return
+  }
   prefs = { ...prefs, [key]: value }
+  if (!prefs.metrics) prefs.saveContexts = false
   save()
+  notify()
+}
+
+function notify(): void {
   for (const listener of [...listeners]) {
     try {
       listener()
@@ -171,4 +151,67 @@ export function subscribePrefs(listener: () => void): () => void {
   return () => {
     listeners.delete(listener)
   }
+}
+
+type LearningBridge = Pick<PredictBridge, 'observeLearning' | 'updateLearning'>
+let active: LearningBridge | undefined
+let summary: ReturnType<typeof summarizeLearning> | undefined
+const learningListeners = new Set<() => void>()
+
+function receive(frame: LearningFrame): void {
+  const state = frame.status === 'ready' ? frame.state : undefined
+  const enabled = state?.enabled === true
+  summary = state?.enabled ? summarizeLearning(state) : undefined
+  if (prefs.personalize !== enabled || prefs.learningStatus !== frame.status) {
+    prefs = { ...prefs, personalize: enabled, learningStatus: frame.status }
+    notify()
+  }
+  for (const listener of learningListeners) listener()
+}
+
+/** One subscription per plugin instance, independent of panel visibility. */
+export function connectLearning(bridge: LearningBridge): () => void {
+  const controller = new AbortController()
+  active = bridge
+  receive({ status: 'loading' })
+  void (async () => {
+    try {
+      for await (const frame of bridge.observeLearning(controller.signal)) {
+        if (controller.signal.aborted || active !== bridge) return
+        receive(frame)
+      }
+    } catch { /* A disconnected host cannot confirm learning state. */ }
+    if (!controller.signal.aborted && active === bridge) receive({ status: 'unavailable' })
+  })()
+  return () => {
+    controller.abort()
+    if (active === bridge) {
+      active = undefined
+      receive({ status: 'unavailable' })
+    }
+  }
+}
+
+function sendLearning(change: LearningChange): void {
+  const bridge = active
+  if (!bridge || prefs.learningStatus === 'loading' || prefs.learningStatus === 'unavailable') return
+  void bridge.updateLearning(change).catch(() => false).then(saved => {
+    if (bridge === active && !saved && prefs.learningStatus !== 'unavailable') {
+      prefs = { ...prefs, learningStatus: 'failed' }
+      notify()
+    }
+  })
+}
+
+export function learningSummary() { return summary }
+
+export function learnPreferences(shape?: string, intent?: string, reply?: ReplyKind): void {
+  if (!prefs.personalize) return
+  const change = sample(shape, intent, reply)
+  if (change) sendLearning(change)
+}
+
+export function subscribeLearning(listener: () => void): () => void {
+  learningListeners.add(listener)
+  return () => { learningListeners.delete(listener) }
 }

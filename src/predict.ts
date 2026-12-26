@@ -9,9 +9,8 @@
  * Contract notes that shaped this file (all verified against the host's own
  * `llm` service):
  *
- *  - `messages` is `RequestMessage = Message | RequestUserInput`. An
- *    `AssistantMessage` requires `source: { kind: 'model', provider, model }`;
- *    a bare `{ role: 'assistant', content }` is refused BEFORE provider I/O.
+ *  - History is a quoted transcript in one user message. The response labels
+ *    the previous HUMAN separately from the next suggestion, including silence.
  *  - Failures do not throw: the stream ends with a `finish` chunk whose
  *    `reason.failure` names the problem. Ignoring that chunk turns a refusal
  *    into a silent empty answer.
@@ -22,34 +21,55 @@
  * @module dsh-next-prompt/predict
  */
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import type { Context } from '@deepseek-ai/cordis'
-import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
+import { symbols, type Context } from '@deepseek-ai/cordis'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { DEFAULT_SETTINGS, type PreferenceHints } from './config.ts'
+import { LearningDomain } from './learningDomain.ts'
+import type { LearningChange, LearningFrame } from './learningState.ts'
 import {
   buildMessage,
   buildSystem,
+  formatCorrection,
   judgePrediction,
   MAX_RESPONSE_CHARS,
   type HistoryEntry,
+  type Intent,
+  type PreviousLabels,
   type Scene,
   type Shape,
 } from './prompt.ts'
-import { predictionText } from './context.ts'
+import { predictionText, replyKey } from './context.ts'
+import { metricId, metricLine, type MetricInput, type PredictionUsage } from './metrics.ts'
+import { RecordStorage } from './recordStorage.ts'
+import type { ModelInput, StorageTarget, StorageUsage } from './recordTypes.ts'
 import { abortable, AsyncTtlCache, LatestValue, PredictionTimeoutError, streamDeadline } from './hostRuntime.ts'
-import { ContextSummaries, ContextWindowExceeded, conservativeRequestMeter, prepareWindowContext, requestMeter, type MessageMeter } from './windowContext.ts'
+import {
+  ContextSummaries, ContextWindowExceeded, conservativeRequestMeter,
+  prepareWindowContext, requestMeter, type MessageMeter, type PreparedContext,
+} from './windowContext.ts'
+
+export type { MetricInput, PredictionUsage } from './metrics.ts'
 
 /** One role-tagged turn from the desktop UI. */
 export interface WireTurn {
   readonly role: 'user' | 'assistant'
   readonly text: string
-  /** Required on assistant turns: the route that produced the message. */
+  /** Source metadata, optional because prediction quotes the transcript. */
   readonly provider?: string
   readonly model?: string
 }
 
 /** One prediction request from the composer. */
 export interface PredictRequest {
+  readonly mode?: 'auto' | 'manual'
+  /** Supplied only by a client that opted in to recording full model inputs. */
+  readonly captureId?: string
+  readonly replyId?: string
+  readonly includeLearning?: boolean
+  /** Ask for official history first. Only a missing projection needs UI input. */
+  readonly deriveOnly?: boolean
   /** Role-tagged conversation tail, oldest → newest. */
   readonly turns: readonly WireTurn[]
   /** Flat fallback text, used when roled messages are not usable. */
@@ -64,86 +84,27 @@ export interface PredictRequest {
   readonly temperature?: number
   /** Full replacement for the built-in system prompt; empty means built-in. */
   readonly promptOverride?: string
+  readonly preferenceHints?: PreferenceHints
 }
 
 /** One prediction result. */
 export interface PredictResult {
+  readonly needsContext?: boolean
+  readonly previous?: PreviousLabels
+  readonly usage?: PredictionUsage
   /** The predicted next user message, or '' when unavailable. */
   readonly text: string
-  /** An intentional empty candidate list, not a failed generation. */
+  /** True when the model explicitly returned empty text. */
   readonly empty?: boolean
   /** The scene and shape, echoed so the client can tag its metrics. */
   readonly scene?: Scene
   readonly shape?: Shape
-  /** Every candidate the model returned, for the metrics log. */
-  readonly candidates?: readonly { readonly text: string; readonly shape: Shape }[]
+  readonly intent?: Intent
 }
 
-/**
- * One metrics event from the composer.
- *
- * `shown` is a lightweight counter. `accepted` / `dismissed` carry the
- * transcript and the candidate, so the log can later be turned into training
- * pairs: context in, chosen suggestion out, the user's decision as the label.
- */
-export interface MetricInput {
-  readonly kind: 'shown' | 'accepted' | 'dismissed'
-  /** The key that produced an acceptance (`ArrowRight` or `Tab`). */
-  readonly key?: string
-  readonly sessionId?: string
-  readonly scene?: string
-  readonly shape?: string
-  readonly provider?: string
-  readonly model?: string
-  readonly length?: number
-  /** FNV-1a of the suggestion text, so "same suggestion" is comparable. */
-  readonly hash?: string
-  /** The transcript tail the prediction was made from (decision events only). */
-  readonly context?: string
-  /** The suggestion the user accepted or dismissed. */
-  readonly candidate?: string
-  /** Every candidate the model returned, for later ranking work. */
-  readonly candidates?: readonly { readonly text: string; readonly shape: string }[]
-}
-
-/** Where the local metrics log lives, and how large it may grow. */
-const METRICS_DIR = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-next-prompt')
-const METRICS_FILE = join(METRICS_DIR, 'metrics.jsonl')
-const METRICS_ROTATED = join(METRICS_DIR, 'metrics.1.jsonl')
-const METRICS_MAX_BYTES = 20 * 1024 * 1024
-/** Context is tail-truncated: enough to see the exchange, not the whole session. */
-const METRICS_CONTEXT_CHARS = 8000
-/** One candidate bound, matching the prompt's runaway guard. */
-const METRICS_TEXT_CHARS = 240
-
-/** Batch adjacent metrics and serialize rotation/appends instead of racing per event. */
-const metricLines: string[] = []
-let metricWriting = false
-let metricDirectory: Promise<unknown> | undefined
-function appendMetric(line: string): void {
-  metricLines.push(line)
-  if (metricWriting) return
-  metricWriting = true
-  void (async (): Promise<void> => {
-    try {
-      metricDirectory ??= mkdir(METRICS_DIR, { recursive: true }).catch((error: unknown) => { metricDirectory = undefined; throw error })
-      await metricDirectory
-      while (metricLines.length > 0) {
-        const batch = metricLines.splice(0, 64).join('')
-        try {
-          const info = await stat(METRICS_FILE)
-          if (info.size > METRICS_MAX_BYTES) await rename(METRICS_FILE, METRICS_ROTATED)
-        } catch { /* first event: append creates the file */ }
-        await appendFile(METRICS_FILE, batch, 'utf8')
-      }
-    } catch (error) {
-      metricLines.length = 0
-      console.warn('[dsh-next-prompt] metrics write failed:', error)
-    } finally {
-      metricWriting = false
-    }
-  })()
-}
+/** All services using this plugin directory share one ordered writer. */
+const records = new RecordStorage(join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-next-prompt'))
+let captureGeneration = 0
 
 /** One trace line: what the pipeline did, and when. */
 export interface TraceEvent {
@@ -160,14 +121,17 @@ export interface ModelChoice {
   readonly modelLabel?: string
   /** The vendor's display name, used as the option group heading. */
   readonly providerLabel?: string
-  /** Declared reasoning tiers; empty when the route offers none. */
+  /** Compatibility field. routeInfo() loads tiers for the selected model. */
   readonly efforts: readonly string[]
   readonly contextWindow?: number
 }
 
 /** Live (or last) pipeline status, plus everything the panel needs. */
 export interface PredictStatus {
+  readonly previous?: PreviousLabels
   readonly active: boolean
+  /** Cumulative cost including checkpoints and earlier rejected attempts. */
+  readonly usage?: PredictionUsage
   /** Terminal failure, separate from deliberate silence and user cancellation. */
   readonly error?: string
   readonly startedAt?: number
@@ -180,9 +144,14 @@ export interface PredictStatus {
   readonly reasoning?: string
   /** The final suggestion text, when one was produced. */
   readonly output?: string
-  /** The conversation state used to constrain legal candidates. */
+  readonly mode?: 'auto' | 'manual'
+  readonly shape?: Shape
+  readonly intent?: Intent
+  /** Independent sample sizes in the original request, preserved on cache hits. */
+  readonly learningSamples?: { style: number; intent: number }
+  /** Scene label supplied by the prediction model. */
   readonly scene?: Scene
-  /** The model deliberately returned no candidates for this scene. */
+  /** The model deliberately returned empty text for this scene. */
   readonly empty?: boolean
   /** Input tokens of the last completed call, and the route's window. */
   readonly inputTokens?: number
@@ -209,42 +178,41 @@ interface HostEffortInfo {
   readonly name?: string
 }
 
+interface HostTokenUsage {
+  inputTokens?: number
+  outputTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+}
+
+interface HostChunk {
+  type?: string
+  text?: string
+  usage?: HostTokenUsage
+  reason?: { kind?: string; failure?: { message?: string; code?: string; status?: number } }
+}
+
 /** The `llm` service surface used here. */
 interface HostLlm {
-  stream(options: {
-    provider: string
-    model: string
-    system?: string
-    /** `RequestUserInput` is the only message shape needing no source metadata. */
-    messages: readonly {
-      role: 'user' | 'assistant'
-      content: readonly { type: 'text'; text: string }[]
-      /** Assistant turns only: the route that produced the message. */
-      source?: { kind: 'model'; provider: string; model: string }
-    }[]
-    maxTokens?: number
-    temperature?: number
-    reasoningEffort?: string
-    signal?: AbortSignal
-  }): AsyncIterable<{
-    type?: string
-    text?: string
-    /** Present on the terminal `finish` chunk. */
-    reason?: { kind?: string; failure?: { message?: string; code?: string; status?: number } }
-  }>
+  stream(options: ModelInput & { signal: AbortSignal }): AsyncIterable<HostChunk>
   resolveModelInfo?: (provider: string, model: string) => Promise<unknown>
   listModels?: (provider: string) => Promise<readonly { id: string; name?: string }[]>
   listProviders?: () => readonly { id: string; name?: string }[]
 }
 
+interface HostRoute {
+  provider: string
+  model: string
+}
+
 /** The `agentDefaultModel` surface used here. */
 interface HostDefaultModel {
-  currentSelection?: () => { provider?: string; model?: string }
+  currentSelection?: () => HostRoute
 }
 
 /** One live session: its route plus the official derived message history. */
 interface HostSession {
-  requestContext?: () => { provider?: string; model?: string } | undefined
+  requestContext?: () => HostRoute | undefined
   /**
    * The host's own projection of the session log into the messages the model
    * sees. Assistant messages carry the provider/model that produced them, so
@@ -265,6 +233,47 @@ interface HostSessions {
   get?: (id: string) => HostSession | undefined
 }
 
+interface HostProjections {
+  getProjections(session: HostSession, keys: string[]): {
+    values: { modelSelection?: { next: HostRoute | null } }
+    error?: unknown
+  }
+}
+
+function getSession(ctx: HostServices, sessionId?: string): HostSession | undefined {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  try { return (ctx.get?.('sessions') as HostSessions | undefined)?.get?.(sessionId) }
+  catch { return undefined }
+}
+
+/** A selection made since the last model call is newer than requestContext(). */
+function sessionRoute(ctx: HostServices, session?: HostSession): HostRoute | undefined {
+  if (session !== undefined) {
+    try {
+      const projections = ctx.get?.('sessionProjections') as HostProjections | undefined
+      const snapshot = projections?.getProjections(session, ['modelSelection'])
+      const next = snapshot?.values.modelSelection?.next
+      if (next && snapshot?.error === undefined) return next
+    } catch { /* Older hosts may not expose the selection projection. */ }
+    try {
+      const previous = session.requestContext?.()
+      if (previous) return previous
+    } catch { /* No request context; use the deployment default. */ }
+  }
+  try { return (ctx.get?.('agentDefaultModel') as HostDefaultModel | undefined)?.currentSelection?.() }
+  catch { return undefined }
+}
+
+/** Keep the session's own route distinct from the prediction-only override. */
+function resolveRoute(ctx: HostServices, session: HostSession | undefined, provider?: string, model?: string) {
+  const route = sessionRoute(ctx, session)
+  return {
+    provider: typeof provider === 'string' && provider !== '' ? provider : route?.provider ?? '',
+    model: typeof model === 'string' && model !== '' ? model : route?.model ?? '',
+    ...(route === undefined ? {} : { sessionProvider: route.provider, sessionModel: route.model }),
+  }
+}
+
 /** Stop stalled metadata/preparation; successful summary chunks renew this deadline. */
 const REQUEST_IDLE_DEADLINE_MS = 90000
 
@@ -276,14 +285,30 @@ interface HostModelInfo {
 }
 const capabilityCaches = new WeakMap<HostLlm, AsyncTtlCache<string, HostModelInfo | undefined>>()
 function resolveCapabilities(llm: HostLlm, provider: string, model: string): Promise<HostModelInfo | undefined> {
-  let cache = capabilityCaches.get(llm)
-  if (cache === undefined) { cache = new AsyncTtlCache(); capabilityCaches.set(llm, cache) }
+  // Cordis creates a fresh view for each ctx.get(). Only the cache key uses
+  // the original service; the call still needs the caller's bound context.
+  const owner = (Reflect.get(llm, symbols.original) as HostLlm | undefined) ?? llm
+  let cache = capabilityCaches.get(owner)
+  if (cache === undefined) { cache = new AsyncTtlCache(); capabilityCaches.set(owner, cache) }
   return cache.get(JSON.stringify([provider, model]), async () => await llm.resolveModelInfo?.(provider, model) as HostModelInfo | undefined)
 }
 
-let liveStatus: PredictStatus | null = null
-let lastStatus: PredictStatus | null = null
-let displayedRun: PredictionRun | null = null
+const NO_USAGE: PredictionUsage = {
+  inputTokens: 0, outputTokens: 0, summaryTokens: 0, correctionTokens: 0,
+  summaryCalls: 0, predictionCalls: 0, estimated: false, elapsedMs: 0,
+}
+
+/** One small slot per session. Keep the reply fingerprint and the result,
+ * without holding on to conversation history, model reasoning or full traces. */
+interface TurnPrediction {
+  readonly key: string
+  result: PredictResult
+  details: Partial<PredictStatus>
+}
+
+function replyFingerprint(turns: readonly HistoryEntry[], replyId?: string): string {
+  return createHash('sha256').update(replyKey(turns, replyId)).digest('hex')
+}
 
 /** Every request owns its mutable status; old completions cannot replace a newer run. */
 class PredictionRun {
@@ -296,22 +321,34 @@ class PredictionRun {
   constructor(request: PredictRequest, publish: (value: PredictStatus) => void) {
     this.publish = publish
     this.current = { active: true, startedAt: Date.now(), events: [],
+      ...(request.mode === undefined ? {} : { mode: request.mode }),
       ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }) }
     this.updates = new LatestValue(this.current)
   }
-  get status(): PredictStatus | null { return this.current }
-  set status(value: PredictStatus | null) {
-    if (value === null || this.finished) return
+  get status(): PredictStatus { return this.current }
+  set status(value: PredictStatus) {
+    if (this.finished) return
     this.current = value
     this.updates.publish(value)
-    if (displayedRun === this) {
-      liveStatus = value.active ? value : null
-      if (!value.active) lastStatus = value
-      this.publish(value)
-    }
+    this.publish(value)
   }
   trace(text: string): void {
     this.status = { ...this.current, events: [...this.current.events, { t: Date.now() - (this.current.startedAt ?? Date.now()), text }] }
+  }
+  recordCall(kind: 'summary' | 'prediction' | 'correction', input: number, output: number, reported?: HostTokenUsage): void {
+    const prev = this.current.usage ?? NO_USAGE
+    const summary = kind === 'summary'
+    this.status = { ...this.current, usage: {
+      inputTokens: prev.inputTokens + input, outputTokens: prev.outputTokens + output,
+      summaryTokens: prev.summaryTokens + (summary ? input : 0),
+      correctionTokens: prev.correctionTokens + (kind === 'correction' ? input : 0),
+      summaryCalls: prev.summaryCalls + (summary ? 1 : 0),
+      predictionCalls: prev.predictionCalls + (summary ? 0 : 1),
+      cacheReadTokens: (prev.cacheReadTokens ?? 0) + (reported?.cacheReadTokens ?? 0),
+      cacheWriteTokens: (prev.cacheWriteTokens ?? 0) + (reported?.cacheWriteTokens ?? 0),
+      estimated: prev.estimated || reported?.inputTokens === undefined || reported.outputTokens === undefined,
+      elapsedMs: Date.now() - (this.current.startedAt ?? Date.now()),
+    } }
   }
   fail(error: unknown): void {
     const reason: unknown = this.controller.signal.aborted ? this.controller.signal.reason : error
@@ -324,7 +361,9 @@ class PredictionRun {
     this.trace(`prediction failed: ${message}`)
   }
   complete(): void {
-    this.status = { ...this.current, active: false }
+    if (this.finished) return
+    const elapsedMs = Date.now() - (this.current.startedAt ?? Date.now())
+    this.status = { ...this.current, active: false, usage: { ...(this.current.usage ?? NO_USAGE), elapsedMs } }
     this.finished = true
     this.updates.close()
   }
@@ -332,18 +371,25 @@ class PredictionRun {
 
 /** The prediction service: turns recent conversation into a next prompt. */
 export class NextPromptService extends TypertRemoteService {
+  private readonly learning: LearningDomain
   private readonly runs = new Map<string, PredictionRun>()
-  private readonly statuses = new LatestValue<PredictStatus>({ active: false, events: [] })
+  private displayedRun: PredictionRun | null = null
+  private lastStatus: PredictStatus = { active: false, events: [] }
+  private readonly statuses = new LatestValue<PredictStatus>(this.lastStatus)
   private disposed = false
   private readonly contextSummaries = new ContextSummaries()
+  private readonly predictions = new Map<string, TurnPrediction>()
   constructor(ctx: Context) {
     super(ctx, 'nextPrompt')
+    this.learning = new LearningDomain(ctx)
     ctx.effect(() => () => {
       this.disposed = true
       for (const state of this.runs.values()) { state.controller.abort(); state.complete() }
       this.runs.clear()
       this.contextSummaries.clear()
+      this.predictions.clear()
       this.statuses.close()
+      return this.learning.close()
     }, 'nextPrompt lifetimes')
   }
 
@@ -357,15 +403,31 @@ export class NextPromptService extends TypertRemoteService {
     return await this.start(request, signal).pending
   }
 
+  /** Preview only. A cache miss must never start a run or interrupt a refresh. */
+  @Remote('cachedPrediction')
+  cachedPrediction(request: Pick<PredictRequest, 'sessionId' | 'replyId' | 'turns'>): string {
+    if (!request?.sessionId || !Array.isArray(request.turns) || request.turns.at(-1)?.role !== 'assistant') return ''
+    const slot = this.predictions.get(request.sessionId)
+    if (!slot?.result.text || slot.details.error || slot.result.empty) return ''
+    return slot.key === replyFingerprint(request.turns, request.replyId) ? slot.result.text : ''
+  }
+
   private start(request: PredictRequest, signal?: AbortSignal): { pending: Promise<PredictResult>; state: PredictionRun } {
     const ctx = (this as unknown as { ctx: HostServices }).ctx
     const callerSignal = signal ?? ctx.invocation?.signal
     const scope = request.sessionId || '(default)'
     this.runs.get(scope)?.controller.abort()
-    const state = new PredictionRun(request, (value) => { this.statuses.publish(value) })
+    const state = new PredictionRun(request, (value) => {
+      if (this.displayedRun !== state) return
+      if (!value.active) {
+        this.lastStatus = value
+        this.displayedRun = null
+      }
+      this.statuses.publish(value)
+    })
     this.runs.set(scope, state)
-    displayedRun = state
-    state.status = state.status
+    this.displayedRun = state
+    this.statuses.publish(state.status)
     const cancel = (): void => { state.controller.abort() }
     if (this.disposed || callerSignal?.aborted) cancel()
     else callerSignal?.addEventListener('abort', cancel, { once: true })
@@ -377,7 +439,7 @@ export class NextPromptService extends TypertRemoteService {
     }
     let timeout = setTimeout(checkDeadline, REQUEST_IDLE_DEADLINE_MS)
     state.renewDeadline = (): void => { deadlineAt = Date.now() + REQUEST_IDLE_DEADLINE_MS }
-    const pending = this.run(ctx, request, state).catch((error: unknown) => {
+    const pending = this.run(ctx, request, state).catch((error: unknown): PredictResult => {
       state.fail(error)
       return { text: '' }
     }).finally(() => {
@@ -386,6 +448,9 @@ export class NextPromptService extends TypertRemoteService {
       callerSignal?.removeEventListener('abort', cancel)
       if (this.runs.get(scope) === state) this.runs.delete(scope)
       state.complete()
+    }).then((result) => {
+      const usage = state.status.usage
+      return request.mode !== undefined && !result.needsContext && usage !== undefined ? { ...result, usage } : result
     })
     return { pending, state }
   }
@@ -396,8 +461,11 @@ export class NextPromptService extends TypertRemoteService {
    */
   @Remote('status')
   status(): PredictStatus {
-    if (liveStatus !== null) return liveStatus
-    return lastStatus ?? { active: false, events: [] }
+    return this.displayedRun?.status ?? this.lastStatus
+  }
+
+  private report(text: string): void {
+    this.lastStatus = { ...this.lastStatus, events: [...this.lastStatus.events.slice(-30), { t: 0, text }] }
   }
 
   /**
@@ -415,6 +483,8 @@ export class NextPromptService extends TypertRemoteService {
     contextWindow?: number
     provider?: string
     model?: string
+    sessionProvider?: string
+    sessionModel?: string
     error?: string
   }> {
     const ctx = (this as unknown as { ctx: HostServices }).ctx
@@ -424,24 +494,9 @@ export class NextPromptService extends TypertRemoteService {
     }
     // Empty provider/model means "whatever the session is using": the panel
     // shows 跟随会话 and still needs that route's real tiers.
-    let resolvedProvider = typeof provider === 'string' ? provider : ''
-    let resolvedModel = typeof model === 'string' ? model : ''
-    if ((resolvedProvider === '' || resolvedModel === '') && typeof sessionId === 'string' && sessionId !== '') {
-      try {
-        const session = (ctx.get?.('sessions') as HostSessions | undefined)?.get?.(sessionId)
-        const route = session?.requestContext?.()
-        resolvedProvider = resolvedProvider !== '' ? resolvedProvider : (route?.provider ?? '')
-        resolvedModel = resolvedModel !== '' ? resolvedModel : (route?.model ?? '')
-      } catch {
-        // Fall through with whatever was given.
-      }
-    }
-    const report = (text: string): void => {
-      const event = { t: 0, text: `routeInfo: ${text}` }
-      lastStatus = lastStatus === null
-        ? { active: false, events: [event] }
-        : { ...lastStatus, events: [...lastStatus.events.slice(-30), event] }
-    }
+    const route = resolveRoute(ctx, getSession(ctx, sessionId), provider, model)
+    const { provider: resolvedProvider, model: resolvedModel } = route
+    const report = (text: string): void => this.report(`routeInfo: ${text}`)
     if (resolvedProvider === '' || resolvedModel === '') {
       report('no route resolved')
       return { efforts: [], error: 'no route resolved' }
@@ -467,72 +522,44 @@ export class NextPromptService extends TypertRemoteService {
       report(`efforts=${JSON.stringify(efforts)}`)
       return {
         efforts,
-        provider: resolvedProvider,
-        model: resolvedModel,
+        ...route,
         ...(info?.context?.contextWindow === undefined ? {} : { contextWindow: info.context.contextWindow }),
       }
     } catch (error) {
       report(`resolveModelInfo threw: ${error instanceof Error ? error.message : String(error)}`)
       return {
         efforts: [],
-        provider: resolvedProvider,
-        model: resolvedModel,
+        ...route,
         error: error instanceof Error ? error.message : String(error),
       }
     }
   }
 
-  /**
-   * List the model routes this prediction can use.
-   *
-   * The list is the user's own configuration: every registered provider route
-   * with the reasoning tiers its adapter declares. The panel offers exactly
-   * these, so a chosen effort is always one the route accepts.
-   * @returns the selectable routes, with the session route first.
-   */
+  /** List providers in parallel. Only the chosen model needs routeInfo(). */
   @Remote('models')
   async models(): Promise<ModelChoice[]> {
     const ctx = (this as unknown as { ctx: HostServices }).ctx
-    const llm = ctx.get?.('llm') as (HostLlm & { listProviders?: () => { id: string; name: string }[] }) | undefined
+    const llm = ctx.get?.('llm') as HostLlm | undefined
     if (llm === undefined) return []
-    const out: ModelChoice[] = []
-    const report = (text: string): void => {
-      const event = { t: 0, text: `models: ${text}` }
-      lastStatus = lastStatus === null
-        ? { active: false, events: [event] }
-        : { ...lastStatus, events: [...lastStatus.events.slice(-30), event] }
-    }
     try {
       const providers = llm.listProviders?.() ?? []
-      report(`providers=${providers.length}${providers.length === 0 ? ' (listProviders missing or empty)' : `: ${providers.map((p) => p.id).join(',')}`}`)
-      for (const provider of providers) {
-        const infos = await llm.listModels?.(provider.id).catch((error: unknown) => {
-          report(`listModels(${provider.id}) failed: ${error instanceof Error ? error.message : String(error)}`)
-          return []
-        }) ?? []
-        report(`listModels(${provider.id})=${infos.length}`)
-        for (const info of infos) {
-          const resolved = await resolveCapabilities(llm, provider.id, info.id).catch(() => undefined) as
-            | { reasoning?: { efforts?: readonly HostEffortInfo[] }; context?: { contextWindow?: number } }
-            | undefined
-          const efforts = (resolved?.reasoning?.efforts ?? [])
-            .map((entry) => entry.id)
-            .filter((id): id is string => typeof id === 'string' && id !== '')
-          out.push({
-            provider: provider.id,
-            model: info.id,
+      const lists = await Promise.all(providers.map(async provider => {
+        try {
+          const infos = await llm.listModels?.(provider.id) ?? []
+          return infos.map((info): ModelChoice => ({
+            provider: provider.id, model: info.id,
             label: `${info.name || info.id} · ${provider.name || provider.id}`,
             modelLabel: info.name || info.id,
             providerLabel: provider.name || provider.id,
-            efforts,
-            ...(resolved?.context?.contextWindow === undefined ? {} : { contextWindow: resolved.context.contextWindow }),
-          })
+            efforts: [],
+          }))
+        } catch (error) {
+          this.report(`listModels(${provider.id}) failed: ${error instanceof Error ? error.message : String(error)}`)
+          return []
         }
-      }
-    } catch {
-      // A provider that cannot enumerate its models simply contributes none.
-    }
-    return out
+      }))
+      return lists.flat()
+    } catch { return [] }
   }
 
   /**
@@ -579,68 +606,46 @@ export class NextPromptService extends TypertRemoteService {
    */
   @Remote('note')
   note(note: string): void {
-    const event = { t: 0, text: `gate: ${note}` }
-    if (liveStatus !== null && displayedRun !== null) {
-      displayedRun.status = { ...liveStatus, events: [...liveStatus.events, event] }
+    const text = `gate: ${note}`
+    if (this.displayedRun !== null) {
+      const live = this.displayedRun.status
+      this.displayedRun.status = { ...live, events: [...live.events, { t: 0, text }] }
       return
     }
-    lastStatus = lastStatus === null
-      ? { active: false, events: [event] }
-      : { ...lastStatus, events: [...lastStatus.events.slice(-30), event] }
-    this.statuses.publish(lastStatus)
+    this.report(text)
+    this.statuses.publish(this.lastStatus)
   }
 
-  /**
-   * Append one composer metrics event to the local log.
-   *
-   * The desktop UI cannot touch the filesystem, and localStorage is unusable here
-   * because the GUI port changes on every launch (a different origin each
-   * time). The host is the only place that can persist a counter across
-   * restarts, so the client reports here and this appends one JSON line.
-   *
-   * Local only: nothing is uploaded. `shown` stores counts; a decision stores
-   * the transcript tail plus the candidate, which is what makes the log
-   * reusable as training data.
-   * @param event - what happened in the composer.
-   * @returns nothing (fire and forget).
-   */
+  /** Committed learning snapshots are separate from the panel's prediction trace. */
+  @Remote({ mode: 'stream' })
+  observeLearning(signal?: AbortSignal): AsyncIterable<LearningFrame> {
+    const ctx = (this as unknown as { ctx: HostServices }).ctx
+    return this.learning.observe(signal ?? ctx.invocation?.signal)
+  }
+
+  @Remote('updateLearning')
+  updateLearning(change: LearningChange): Promise<{ saved: boolean }> {
+    return this.learning.update(change)
+  }
+
+  /** New metric lines carry no conversation or suggestion text. */
   @Remote('metric')
   metric(event: MetricInput): void {
-    if (event === null || typeof event !== 'object') return
-    if (event.kind !== 'shown' && event.kind !== 'accepted' && event.kind !== 'dismissed') return
-    // Rebuild the record field by field: this is the one place where data from
-    // the desktop UI crosses into a file, so nothing unbounded may pass through.
-    const text = (value: unknown): string | undefined =>
-      typeof value === 'string' && value !== '' ? value.slice(0, METRICS_TEXT_CHARS) : undefined
-    const context = typeof event.context === 'string' && event.context !== ''
-      ? event.context.slice(-METRICS_CONTEXT_CHARS)
-      : undefined
-    const candidates = Array.isArray(event.candidates)
-      ? event.candidates
-        .slice(0, 3)
-        .map((entry) => ({
-          text: typeof entry?.text === 'string' ? entry.text.slice(0, METRICS_TEXT_CHARS) : '',
-          shape: typeof entry?.shape === 'string' ? entry.shape : '',
-        }))
-        .filter((entry) => entry.text !== '')
-      : undefined
-    const record = {
-      ts: Date.now(),
-      v: 2,
-      kind: event.kind,
-      ...(typeof event.key === 'string' ? { key: event.key.slice(0, 16) } : {}),
-      ...(typeof event.sessionId === 'string' ? { sessionId: event.sessionId } : {}),
-      ...(typeof event.scene === 'string' ? { scene: event.scene } : {}),
-      ...(typeof event.shape === 'string' ? { shape: event.shape } : {}),
-      ...(typeof event.provider === 'string' ? { provider: event.provider } : {}),
-      ...(typeof event.model === 'string' ? { model: event.model } : {}),
-      ...(typeof event.length === 'number' ? { length: event.length } : {}),
-      ...(typeof event.hash === 'string' ? { hash: event.hash } : {}),
-      ...(context === undefined ? {} : { context }),
-      ...(text(event.candidate) === undefined ? {} : { candidate: text(event.candidate) }),
-      ...(candidates === undefined || candidates.length === 0 ? {} : { candidates }),
-    }
-    appendMetric(`${JSON.stringify(record)}\n`)
+    const line = metricLine(event)
+    if (line !== undefined) records.metric(line)
+  }
+
+  @Remote('storageUsage')
+  storageUsage(): Promise<StorageUsage> {
+    return records.usage()
+  }
+
+  @Remote('clearStorage')
+  async clearStorage(target: StorageTarget): Promise<StorageUsage> {
+    if (target !== 'contexts' && target !== 'metrics') throw new Error('Unknown storage target')
+    // A prediction already in flight when the user clears the files must not restore them.
+    if (target === 'contexts') captureGeneration++
+    return records.clear(target)
   }
 
   /**
@@ -651,6 +656,7 @@ export class NextPromptService extends TypertRemoteService {
    */
   private async run(ctx: HostServices, request: PredictRequest, state: PredictionRun): Promise<PredictResult> {
     const signal = state.controller.signal
+    const generation = captureGeneration
     if (signal.aborted) return { text: '' }
     const trace = (text: string): void => { state.trace(text) }
     const turns = Array.isArray(request?.turns)
@@ -666,27 +672,14 @@ export class NextPromptService extends TypertRemoteService {
       return { text: '' }
     }
 
-    let provider = request.provider
-    let model = request.model
-    if ((provider === undefined || model === undefined) && typeof request?.sessionId === 'string' && request.sessionId !== '') {
-      try {
-        const session = (ctx.get?.('sessions') as HostSessions | undefined)?.get?.(request.sessionId)
-        const route = session?.requestContext?.()
-        provider = provider ?? route?.provider
-        model = model ?? route?.model
-      } catch {
-        // A session that is gone falls through to the deployment default.
-      }
-    }
-    if (provider === undefined || model === undefined) {
-      const selection = (ctx.get?.('agentDefaultModel') as HostDefaultModel | undefined)?.currentSelection?.()
-      provider = provider ?? selection?.provider
-      model = model ?? selection?.model
-    }
-    if (provider === undefined || model === undefined) {
+    const session = getSession(ctx, request.sessionId)
+    const route = resolveRoute(ctx, session, request.provider, request.model)
+    const { provider, model } = route
+    if (provider === '' || model === '') {
       trace('no model route resolved')
       return { text: '' }
     }
+    state.status = { ...state.status, ...route }
 
     /**
      * The official derived history, when the host can provide it.
@@ -697,15 +690,17 @@ export class NextPromptService extends TypertRemoteService {
      * the node list.
      */
     const derived = ((): readonly HostMessage[] | undefined => {
-      if (typeof request?.sessionId !== 'string' || request.sessionId === '') return undefined
       try {
-        const session = (ctx.get?.('sessions') as HostSessions | undefined)?.get?.(request.sessionId)
         const messages = session?.deriveMessages?.()
         return Array.isArray(messages) ? messages : undefined
       } catch {
         return undefined
       }
     })()
+    if (derived === undefined && request.deriveOnly === true) {
+      trace('official history unavailable; requesting desktop turns')
+      return { text: '', needsContext: true }
+    }
 
     /**
      * Flatten one derived message to its text.
@@ -719,9 +714,13 @@ export class NextPromptService extends TypertRemoteService {
     const toHistoryEntry = (message: HostMessage): HistoryEntry | null => {
       const role = message.role
       if (role !== 'user' && role !== 'assistant') return null
+      // Harness also uses the user role for injected notices and environment
+      // snapshots. Only genuine user input can represent the person's intent.
+      const source = message.source?.kind
+      if (role === 'user' && source !== undefined && source !== 'user' && source !== 'compact-checkpoint') return null
       const text = predictionText(message.content ?? [])
       if (text === '') return null
-      return { role, text, ...(message.source?.kind === 'compact-checkpoint' ? { checkpoint: true } : {}) }
+      return { role, text, ...(source === 'compact-checkpoint' ? { checkpoint: true } : {}) }
     }
 
     const fromDerived = derived?.map(toHistoryEntry).filter((entry): entry is HistoryEntry => entry !== null)
@@ -740,6 +739,34 @@ export class NextPromptService extends TypertRemoteService {
       trace('no conversation to predict from')
       return { text: '' }
     }
+    // The trigger only controls reuse. A refresh replaces the same slot, even
+    // if the new prediction is silent. Older callers don't supply a trigger.
+    let slot: TurnPrediction | undefined
+    if (request.mode && request.sessionId) {
+      if (history.at(-1)?.role !== 'assistant') {
+        trace('waiting for an assistant reply')
+        return { text: '' }
+      }
+      const key = replyFingerprint(history, request.replyId)
+      const previous = this.predictions.get(request.sessionId)
+      if (request.mode === 'auto' && previous?.key === key) {
+        state.status = { ...state.status, ...previous.details, usage: { ...NO_USAGE, cached: true } }
+        trace('restored prediction for this reply; no model calls')
+        return previous.result
+      }
+      // Record the attempt before starting work. Returning to a cancelled or
+      // failed turn should not silently issue another paid request.
+      slot = { key, result: { text: '' }, details: { error: '本轮预测未完成，可手动重新预测。' } }
+      this.predictions.set(request.sessionId, slot)
+    }
+    const remember = (result: PredictResult): PredictResult => {
+      if (slot && !signal.aborted) {
+        const { active, startedAt, events, usage, thinking, reasoning, sessionProvider, sessionModel, ...details } = state.status
+        slot.details = details
+        slot.result = result
+      }
+      return result
+    }
     const useDerived = fromDerived !== undefined
     let modelInfo: HostModelInfo | undefined
     try { modelInfo = await abortable(resolveCapabilities(llm, provider, model), signal) }
@@ -747,7 +774,10 @@ export class NextPromptService extends TypertRemoteService {
     const declaredEffort = pickLowEffort(modelInfo)
     const contextWindow = modelInfo?.context?.contextWindow
     if (signal.aborted) return { text: '' }
-    const system = buildSystem(request.promptOverride)
+    const builtin = typeof request.promptOverride !== 'string' || !request.promptOverride.trim()
+    const stats = builtin && request.includeLearning === true ? this.learning.predictionStats() : undefined
+    const system = buildSystem(request.promptOverride, stats, request.preferenceHints)
+    const temperature = typeof request.temperature === 'number' && Number.isFinite(request.temperature) ? request.temperature : DEFAULT_SETTINGS.temperature
     const meter = ctx.get?.('tokenMeter') as MessageMeter | undefined
     let measure = requestMeter(meter)
     trace(`route ${provider}/${model}; ${useDerived ? 'Harness derived history' : 'desktop UI fallback'} (${history.length} complete messages)`)
@@ -762,9 +792,11 @@ export class NextPromptService extends TypertRemoteService {
      * @returns the accumulated text plus a chunk summary for the trace.
      */
     const collect = async (effort: string | undefined, call: {
-      system: string; message: string; maxTokens: number; checkpoint?: boolean
+      system: string; message: string; maxTokens: number
+      kind: 'summary' | 'prediction' | 'correction'; estimatedInput?: number
     }): Promise<{
-      out: string; reasoning: string; inputTokens: number; summary: string; failure?: string; failureCode?: string
+      input: ModelInput
+      out: string; reasoning: string; inputTokens?: number; summary: string; failure?: string; failureCode?: string
     }> => {
       state.renewDeadline()
       const abort = new AbortController()
@@ -773,20 +805,24 @@ export class NextPromptService extends TypertRemoteService {
       else signal.addEventListener('abort', cancel, { once: true })
       const deadline = streamDeadline((error) => { abort.abort(error) })
       trace('stream deadlines: first content 60s, idle 30s, maximum 180s; text and thinking both count as progress')
-      let iterator: AsyncIterator<{ type?: string; text?: string; reason?: { kind?: string; failure?: { message?: string } } }> | undefined
+      let iterator: AsyncIterator<HostChunk> | undefined
+      const checkpoint = call.kind === 'summary'
+      let usage: HostTokenUsage | undefined
+      let inputTokens: number | undefined
+      let outputBytes = 0
+      const encoder = new TextEncoder()
       try {
         if (abort.signal.aborted) throw new Error('prediction cancelled')
-        iterator = llm.stream({
-          provider: provider as string, model: model as string,
+        const input: ModelInput = {
+          provider, model,
           system: call.system, messages: [{ role: 'user', content: [{ type: 'text', text: call.message }] }],
-          maxTokens: call.maxTokens, temperature: request.temperature ?? 0.5,
-          signal: abort.signal,
+          maxTokens: call.maxTokens, temperature,
           ...(effort === undefined ? {} : { reasoningEffort: effort }),
-        })[Symbol.asyncIterator]()
+        }
+        iterator = llm.stream({ ...input, signal: abort.signal })[Symbol.asyncIterator]()
         let out = ''
         let reasoning = ''
         let reasoningPushedAt = 0
-        let inputTokens = 0
         let textChunks = 0
         let finish = ''
         let failure: string | undefined
@@ -796,17 +832,18 @@ export class NextPromptService extends TypertRemoteService {
           if (item.done) break
           const chunk = item.value
           if ((chunk?.type === 'text-delta' || chunk?.type === 'reasoning-delta') && typeof chunk.text === 'string' && chunk.text !== '') {
+            outputBytes += encoder.encode(chunk.text).length
             deadline.progress()
             state.renewDeadline()
           }
           if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
             out += chunk.text
-            if (!call.checkpoint) out = out.slice(0, MAX_RESPONSE_CHARS + 1)
+            if (!checkpoint) out = out.slice(0, MAX_RESPONSE_CHARS + 1)
             textChunks += 1
           } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') {
             reasoning = (reasoning + chunk.text).slice(-4000)
             const now = Date.now()
-            if (state.status !== null && (state.status.thinking !== true || now - reasoningPushedAt > 250)) {
+            if (state.status.thinking !== true || now - reasoningPushedAt > 250) {
               reasoningPushedAt = now
               state.status = { ...state.status, thinking: true, reasoning }
             }
@@ -815,16 +852,20 @@ export class NextPromptService extends TypertRemoteService {
             finish = `finish=${kind}`
             if (kind === 'error' || kind === 'aborted') {
               failure = chunk.reason?.failure?.message ?? kind
-              failureCode = (chunk.reason?.failure as { code?: string } | undefined)?.code
+              failureCode = chunk.reason?.failure?.code
             }
-            if (call.checkpoint && kind === 'max-tokens') failure = 'context checkpoint reached its output limit'
+            if (checkpoint && kind === 'max-tokens') failure = 'context checkpoint reached its output limit'
           } else if (chunk?.type === 'usage') {
-            const usage = (chunk as { usage?: { inputTokens?: number } }).usage
-            if (typeof usage?.inputTokens === 'number') inputTokens = usage.inputTokens
+            usage = chunk.usage
+            // Harness reports cached and uncached prompt tokens separately.
+            if (typeof usage?.inputTokens === 'number') {
+              inputTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+            }
           }
-          if ((!call.checkpoint && out.length > MAX_RESPONSE_CHARS) || failure !== undefined) break
+          if ((!checkpoint && out.length > MAX_RESPONSE_CHARS) || failure !== undefined) break
         }
-        return { out, reasoning, inputTokens, summary: `chunks text-delta=${textChunks} ${finish}`,
+        return { input, out, reasoning, summary: `chunks text-delta=${textChunks} ${finish}`,
+          ...(inputTokens === undefined ? {} : { inputTokens }),
           ...(failure === undefined ? {} : { failure }),
           ...(failureCode === undefined ? {} : { failureCode }) }
       } finally {
@@ -834,6 +875,12 @@ export class NextPromptService extends TypertRemoteService {
         // Do not wait forever for a misbehaving iterator's return(). Adapters
         // receive the same abort signal and are required to settle promptly.
         try { void Promise.resolve(iterator?.return?.()).catch(() => {}) } catch { /* already closed */ }
+        // Account for each attempted stream exactly once, including failed and
+        // cancelled attempts. Keep estimates separate from provider billing.
+        if (iterator !== undefined) {
+          state.recordCall(call.kind, inputTokens ?? call.estimatedInput ?? measure(call.system, call.message),
+            usage?.outputTokens ?? Math.ceil(outputBytes / 3), usage)
+        }
       }
     }
 
@@ -847,6 +894,14 @@ export class NextPromptService extends TypertRemoteService {
     if (requested !== undefined && !declaredEffort.all.includes(requested)) {
       trace(`requested effort ${requested} is not declared by this route; using ${declaredEffort.id ?? '(auto)'}`)
     }
+    state.status = {
+      ...state.status,
+      ...(stats ? { learningSamples: { style: stats.style.total, intent: stats.intent.total } } : {}),
+      efforts: declaredEffort.all,
+      ...(declared === undefined ? {} : { effort: declared }),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+    }
+    const routeKey = JSON.stringify([request.sessionId ?? '', provider, model, declared, temperature])
     trace(`effort=${declared ?? '(auto)'}; at most one format correction`)
     const outputTokens = 1024
     const prepare = async (correction?: string) => await prepareWindowContext(history, {
@@ -854,20 +909,22 @@ export class NextPromptService extends TypertRemoteService {
       ...(contextWindow === undefined ? {} : { contextWindow }),
       ...(modelInfo?.defaultMaxTokens === undefined ? {} : { summaryOutputLimit: modelInfo.defaultMaxTokens }),
       ...(correction === undefined ? {} : { correction }),
-      routeKey: JSON.stringify([request.sessionId ?? '', provider, model, declared]),
+      routeKey,
       cache: this.contextSummaries, trace,
       summarize: async (summarySystem, message, maxTokens) => {
-        const result = await collect(declared, { system: summarySystem, message, maxTokens, checkpoint: true })
+        const result = await collect(declared, { system: summarySystem, message, maxTokens, kind: 'summary' })
         if (result.failureCode === 'CONTEXT_WINDOW_EXCEEDED') throw new ContextWindowExceeded(result.failure)
         if (result.failure !== undefined) throw new Error(result.failure)
         return result.out
       },
     })
     let correction: string | undefined
+    let prepared: PreparedContext | undefined
     let recoveredWindow = false
     const recoverWindow = (): boolean => {
       if (recoveredWindow || contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0 || signal.aborted) return false
       recoveredWindow = true
+      prepared = undefined
       measure = conservativeRequestMeter(measure)
       trace('provider confirmed context overflow: re-budgeting complete history with a conservative request estimate')
       return true
@@ -876,24 +933,29 @@ export class NextPromptService extends TypertRemoteService {
     // errors never multiply calls. Summary chunks are required only on overflow.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (signal.aborted) return { text: '' }
-      state.status = state.status === null ? null : { ...state.status,
-        ...(declared === undefined ? {} : { effort: declared }) }
       try {
         const started = Date.now()
         trace(`attempt ${attempt + 1} budget=1024${correction === undefined ? '' : ' with correction'}`)
-        const prepared = await prepare(correction)
-        const transcript = prepared.entries
-        state.status = state.status === null ? null : {
-          ...state.status, provider, model, sessionProvider: provider, sessionModel: model,
-          efforts: declaredEffort.all, inputTokens: prepared.inputTokens,
-          ...(contextWindow === undefined ? {} : { contextWindow }),
+        if (prepared && correction !== undefined) {
+          const inputTokens = measure(system, buildMessage(prepared.entries, correction))
+          if (contextWindow === undefined || contextWindow <= 0 || inputTokens + outputTokens <= contextWindow) {
+            prepared = { ...prepared, inputTokens }
+            trace('correction fits the prepared context; reusing it')
+          } else prepared = undefined
         }
+        prepared ??= await prepare(correction)
+        const transcript = prepared.entries
+        state.status = { ...state.status, inputTokens: prepared.inputTokens }
         trace(`context ready: ${prepared.compacted ? 'checkpoint + recent history' : 'full history'}; estimated ${prepared.inputTokens} input + ${outputTokens} reserved output tokens`)
-        const call = await collect(declared, { system, message: buildMessage(transcript, correction), maxTokens: outputTokens })
+        const call = await collect(declared, {
+          system, message: buildMessage(transcript, correction), maxTokens: outputTokens,
+          kind: correction === undefined ? 'prediction' : 'correction', estimatedInput: prepared.inputTokens,
+        })
         if (signal.aborted) return { text: '' }
-        state.status = state.status === null ? null : { ...state.status,
+        // Only a validated suggestion belongs in output. A correction may be cancelled.
+        state.status = { ...state.status,
           thinking: call.reasoning.length > 0, reasoning: call.reasoning,
-          output: call.out, ...(call.inputTokens > 0 ? { inputTokens: call.inputTokens } : {}) }
+          ...(call.inputTokens !== undefined ? { inputTokens: call.inputTokens } : {}) }
         trace(`attempt done in ${Date.now() - started}ms, ${call.out.length} chars, ${call.summary}`)
         // Authentication, transport errors, rate limits and empty streams are
         // not malformed suggestions. Repeating them with a different effort
@@ -904,28 +966,34 @@ export class NextPromptService extends TypertRemoteService {
           return { text: '' }
         }
         const decision = judgePrediction(call.out, transcript)
-        state.status = state.status === null ? null : { ...state.status, scene: decision.scene }
-        if (decision.verdict.text !== '') {
-          state.status = state.status === null ? null : { ...state.status, output: decision.verdict.text }
-          return { text: decision.verdict.text, scene: decision.scene,
-            ...(decision.verdict.shape === undefined ? {} : { shape: decision.verdict.shape }),
-            candidates: decision.candidates }
+        const { text, shape, intent, empty } = decision.verdict
+        if (text || empty) {
+          const labels = {
+            scene: decision.scene,
+            ...(decision.previous && { previous: decision.previous }),
+            ...(shape === undefined ? {} : { shape }),
+            ...(intent === undefined ? {} : { intent }),
+            ...(empty && { empty }),
+          }
+          state.status = { ...state.status, ...labels, ...(text && { output: text }) }
+          // Capture the exact successful call, including any checkpoint or format correction.
+          // Never send it back to the browser, cache it with the result or log intermediate calls.
+          const attemptId = metricId(request.captureId)
+          if (attemptId && generation === captureGeneration) {
+            records.save({ ts: Date.now(), attemptId, request: call.input, candidate: text })
+          }
+          return remember({ text, ...labels })
         }
-        if (decision.verdict.empty === true) {
-          state.status = state.status === null ? null : { ...state.status, empty: true }
-          return { text: '', empty: true, scene: decision.scene }
-        }
-        trace(`refused (${decision.verdict.reason})`)
+        trace(`invalid prediction format (${decision.verdict.reason})`)
         if (correction !== undefined) break
-        const previous = call.out.trim().replace(/\s+/g, ' ').slice(0, 240)
-        correction = `Your previous answer ${JSON.stringify(previous)} was rejected: ${decision.verdict.reason}. Write a different grounded message in the required JSON format.`
+        correction = formatCorrection(call.out, decision.verdict.reason)
       } catch (error) {
         if (error instanceof ContextWindowExceeded && recoverWindow()) continue
         state.fail(error)
         return { text: '' }
       }
     }
-    state.fail(new Error('模型经过一次纠正后仍未返回合规建议。'))
+    state.fail(new Error('模型经过一次格式纠正后，仍未返回可显示的预测。'))
     return { text: '' }
   }
 }

@@ -8,10 +8,84 @@ const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve() 
 test('bridge descriptors separate cancellation from JSON business arguments', async () => {
   let contribution
   assert.equal(await mountContribution({ remote: { $mount: async (value) => { contribution = value } } }), true)
-  for (const name of ['predict', 'watch', 'observe']) {
+  for (const name of ['predict', 'watch', 'observe', 'observeLearning']) {
     const descriptor = contribution.descriptors.find((entry) => entry.method === name)
     assert.deepEqual(descriptor.cancellation, { parameter: 'signal' })
     assert.equal(descriptor.parameters.some((parameter) => parameter.name === 'signal'), false)
+  }
+  const update = contribution.descriptors.find(entry => entry.method === 'updateLearning')
+  assert.deepEqual(update.parameters.map(p => p.name), ['change'])
+  assert.deepEqual(contribution.descriptors.find(e => e.method === 'storageUsage').parameters, [])
+  assert.deepEqual(contribution.descriptors.find(e => e.method === 'clearStorage').parameters.map(p => p.name), ['target'])
+  assert.deepEqual(contribution.descriptors.find(e => e.method === 'cachedPrediction').parameters.map(p => p.name), ['request'])
+})
+
+test('cache lookup sends only reply identity and unwraps both carrier forms without predicting', async () => {
+  const payloads = []
+  const bridge = make({ predict: assert.fail, async cachedPrediction(request) {
+    payloads.push(request)
+    return request.replyId ? '建议一' : { ok: true, value: '建议二' }
+  } })
+  const first = { role: 'user', text: '之前的问题' }
+  const last = { role: 'assistant', text: '已回答' }
+  const request = { sessionId: 's', turns: [first, { ...last, provider: 'p' }], promptOverride: 'private', draft: 'private' }
+  assert.equal(await bridge.cachedPrediction({ ...request, replyId: 'r' }), '建议一')
+  assert.equal(await bridge.cachedPrediction(request), '建议二')
+  assert.equal(await bridge.cachedPrediction({ sessionId: 's', turns: [first] }), undefined)
+  assert.equal(await bridge.cachedPrediction({ turns: [last] }), undefined)
+  assert.deepEqual(payloads, [
+    { sessionId: 's', replyId: 'r', turns: [last] },
+    { sessionId: 's', turns: [first, last] },
+  ])
+})
+
+test('a missing, empty or failed cache read never falls back to prediction', async () => {
+  const request = { sessionId: 's', turns: [{ role: 'assistant', text: '已回答' }] }
+  let calls = 0
+  for (const cachedPrediction of [undefined, () => '', () => ({ ok: true, value: ' ' }),
+    () => ({ ok: false, value: '旧建议' }), () => { throw new Error('offline') }]) {
+    const bridge = make({ cachedPrediction, predict() { calls++ } })
+    assert.equal(await bridge.cachedPrediction(request), undefined)
+  }
+  assert.equal(calls, 0)
+})
+
+test('usage and scoped clear unwrap the host result and surface unavailable storage', async () => {
+  const usage = { contextCount: 2, contextBytes: 1234, metricBytes: 123, maxCount: 100, maxBytes: 10000, maxMetricBytes: 1000 }
+  const bridge = make({
+    storageUsage: async () => ({ ok: true, value: usage }),
+    clearStorage: async target => {
+      assert.equal(target, 'metrics')
+      return { ...usage, metricBytes: 0 }
+    },
+  })
+  assert.deepEqual(await bridge.storageUsage(), usage)
+  assert.deepEqual(await bridge.clearStorage('metrics'), { ...usage, metricBytes: 0 })
+  await assert.rejects(make({}).storageUsage())
+  await assert.rejects(make({ clearStorage: async () => ({ ok: false }) }).clearStorage('contexts'))
+})
+
+test('the bridge preserves suggestion text that mentions acceptance keys', async () => {
+  for (const text of ['请改成按 Tab 接受。', '按 → 键采纳', '按 Tab 确认']) {
+    const bridge = make({ predict: async () => ({ text }) })
+    assert.equal((await bridge.predict({ turns: [] })).text, text)
+  }
+})
+
+test('both transport paths keep the previous labels and the cache flag even for an empty next', async () => {
+  const previous = { shape: 'choice', intent: 'confirm', reply: 'comparison' }
+  for (const text of ['', '检查一下测试结果。']) {
+    const result = { previous, text, empty: !text, usage: { cached: true } }
+    const snapshot = { active: false, previous, empty: !text, usage: result.usage }
+    const bridge = make({
+      predict: async () => ({ ok: true, value: result }),
+      status: async () => ({ ok: true, value: snapshot }),
+      async *watch() { yield { ok: true, value: snapshot } },
+    })
+    const request = { sessionId: 'a', mode: 'auto', turns: [{ role: 'user', text: '采用第一个方案。' }] }
+    assert.deepEqual(await bridge.predict(request), result)
+    assert.deepEqual(await bridge.status(), snapshot)
+    assert.deepEqual(await Array.fromAsync(bridge.watch(request)), [snapshot])
   }
 })
 
@@ -79,4 +153,31 @@ test('active bridge subscribers see availability changes, not same-value writes'
   setActiveBridge(bridge)
   assert.equal(notifications, 2)
   setActiveBridge(null)
+})
+
+test('transport sends no transcript unless the host explicitly asks for it', async () => {
+  const turns = [{ role: 'user', text: '完整历史' }]
+  const request = { sessionId: 'a', turns, mode: 'auto', temperature: 0.2, includeLearning: true, captureId: 'abcdef' }
+  for (const first of [{ text: '模型建议', intent: 'debug', usage: { inputTokens: 500 } }, { text: '', empty: true }, { text: '' }, { text: '', needsContext: true }]) {
+    const payloads = []
+    const bridge = make({ async predict(data) {
+      payloads.push(data)
+      return payloads.length === 1 ? first : { text: '使用界面历史' }
+    } })
+    const response = await bridge.predict({ ...request, context: '重复的完整历史', deriveOnly: true })
+    assert.deepEqual(payloads[0], { ...request, turns: [], deriveOnly: true })
+    assert.equal(payloads.length, first.needsContext ? 2 : 1)
+    if (first.needsContext) assert.deepEqual(payloads[1], request)
+    assert.equal(response.text, first.needsContext ? '使用界面历史' : first.text)
+    assert.equal(response.intent, first.intent)
+    assert.deepEqual(response.usage, first.usage)
+  }
+})
+
+test('cancelling a compact request prevents the fallback RPC', async () => {
+  const c = new AbortController()
+  let calls = 0
+  const bridge = make({ async predict() { calls++; c.abort(); return { text: '', needsContext: true } } })
+  await bridge.predict({ sessionId: 'a', mode: 'auto', turns: [{ role: 'user', text: '私有内容' }] }, c.signal)
+  assert.equal(calls, 1)
 })

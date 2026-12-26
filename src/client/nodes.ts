@@ -176,19 +176,6 @@ export function buildTurns(nodes: readonly unknown[]): readonly Turn[] {
 }
 
 /**
- * Flatten turns into the single-message fallback shape.
- *
- * Used when the roled request is refused or a turn lacks route metadata: the
- * flat form is what the previous implementation always sent, and it demonstrably
- * reaches the model.
- * @param turns - role-tagged turns.
- * @returns `user: …\nassistant: …` blocks, oldest → newest.
- */
-export function flatten(turns: readonly Turn[]): string {
-  return turns.map((turn) => `${turn.role}: ${turn.text}`).join('\n\n')
-}
-
-/**
  * Describe the raw shape of the first assistant node, for the trace.
  *
  * `providerMetadata` is optional on the contract, and the node may be wrapped

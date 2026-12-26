@@ -15,8 +15,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { NextPrompt } from './NextPrompt.tsx'
-import { TraceButton } from './TraceButton.tsx'
+import { Feather, TraceButton } from './TraceButton.tsx'
 import { SettingsSection } from './SettingsSection.tsx'
+import { connectLearning } from './prefs.ts'
 import { NS, en, zh, type TranslationKeys } from './i18n.ts'
 import { setTranslator, T } from './i18n.ts'
 
@@ -35,26 +36,25 @@ import { disposeOverlay, installStyle } from './overlay.ts'
  * is one console line (the module loader caches the plugin's client half in the
  * host process, so a page refresh alone can serve stale bytes).
  */
-export const BUILD = '2026-10-26 dialog-aware'
+export const BUILD = '2026-12-26 input-assistant-settings'
 
 /** Required services: the slot registry, the locale service. */
 export const inject = ['slots', 'locale']
 
-/** One-time style tag for the settings section. */
-const SETTINGS_CSS = [
-  '.dsh-np-settings{padding:4px 2px;}',
-  '.dsh-np-title{margin:0 0 10px;font-size:14px;font-weight:600;color:var(--dsw-alias-label-primary);}',
-  '.dsh-np-row{display:flex;align-items:flex-start;gap:8px;margin:8px 0;font-size:13px;line-height:1.5;',
-  'color:var(--dsw-alias-label-primary);cursor:pointer;}',
-  '.dsh-np-row input{margin-top:3px;accent-color:var(--dsw-static-blue-900);}',
-  '.dsh-np-row-label{display:block;}',
-  '.dsh-np-row-note{display:block;margin-top:2px;font-size:12px;color:var(--dsw-alias-label-tertiary);}',
-  '.dsh-np-note{margin:10px 0 0;font-size:12px;color:var(--dsw-alias-label-tertiary);}',
-  '.dsh-np-trace-trigger{border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:2px 8px;',
-  'font-size:12px;line-height:1.5;cursor:pointer;background:transparent;',
-  'color:var(--dsw-alias-label-secondary);}',
-  '.dsh-np-trace-trigger:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);}',
-].join('')
+const SECTION_ID = 'dsh-next-prompt'
+
+/** DSH 0.4 shares the sidebar settings store with its menu and shortcut.
+ * Its root handle returns that same instance. Older shells can lack this action.
+ */
+export function openInputSettings(ctx: ClientContext): boolean {
+  const key = 'sidebar.settings' as Parameters<typeof ctx.slots.entriesOfSlot>[0]
+  const entry = ctx.slots.entriesOfSlot?.(key)[0]
+  const store = entry?.store as { create?(): { actions?: { openSection?(id: string): void } } } | undefined
+  const actions = store?.create?.().actions
+  if (!actions?.openSection) return false
+  actions.openSection(SECTION_ID)
+  return true
+}
 
 /**
  * Client plugin body: register the dictionaries, the composer entry and the
@@ -63,20 +63,14 @@ const SETTINGS_CSS = [
  */
 export function apply(ctx: ClientContext): void {
   console.info(`[dsh-next-prompt] client build ${BUILD}`)
-  const style = document.createElement('style')
-  style.dataset.pluginCss = 'dsh-np-settings'
-  style.textContent = SETTINGS_CSS
-  document.head.appendChild(style)
-
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-next-prompt: dictionaries')
   setTranslator(ctx.locale.bind(NS))
 
   // Style first: the overlay hides the composer's own placeholder.
-  installStyle()
+  installStyle(() => openInputSettings(ctx))
   // Every module-level resource dies with this plugin instance.
   ctx.effect(() => () => {
     disposeOverlay()
-    style.remove()
   }, 'dsh-next-prompt: overlay resources')
 
   // The prediction needs the `remote` service: mount this package's host face
@@ -84,13 +78,16 @@ export function apply(ctx: ClientContext): void {
   ctx.inject(['remote'], (remoteCtx) => {
     let disposed = false
     let ownedBridge: PredictBridge | null = null
+    let stopLearning: (() => void) | undefined
     remoteCtx.effect(() => () => {
       disposed = true
+      stopLearning?.()
       if (ownedBridge !== null && getActiveBridge() === ownedBridge) setActiveBridge(null)
     }, 'dsh-next-prompt: remote bridge')
     void mountContribution(remoteCtx).then((mounted) => {
       if (!mounted || disposed) return
       ownedBridge = createBridge(remoteCtx)
+      if (ownedBridge) stopLearning = connectLearning(ownedBridge)
       setActiveBridge(ownedBridge)
     })
   })
@@ -106,10 +103,13 @@ export function apply(ctx: ClientContext): void {
     { name: 'conversation.input.left', id: 'dsh-next-prompt-trace' },
     TraceButton,
   ))
+  ctx.slots.inject('settings.section.icon', () => ctx.slots.register(
+    { name: 'settings.section.icon', id: SECTION_ID }, Feather,
+  ))
   ctx.slots.inject('settings.section', () => ctx.slots.register(
     {
       name: 'settings.section',
-      id: 'dsh-next-prompt',
+      id: SECTION_ID,
       order: 61,
       locale: NS,
       label: () => T('settings.nav'),

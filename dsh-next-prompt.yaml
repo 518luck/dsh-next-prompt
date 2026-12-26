@@ -1,0 +1,42 @@
+# 下一句预测 · 自动触发和手动刷新共用
+# provider 和 model 同时为空时跟随当前会话。
+provider: ""
+model: ""
+
+# effort 为空时自动选择推理强度。
+effort: ""
+# 温度范围为 0 到 1。温度越低，输出越稳定。
+temperature: 0.5
+
+# 开启学习后，单独统计已识别的表达和意图。没有样本的维度会省略。
+# {{total}} 是该维度的样本总数，{{shape}} 和 {{intent}} 展开为各类型的次数和占比。
+# 自动和手动预测共用这段说明。
+preferenceHints:
+  intro: "用户已发消息的分类统计，仅供预测参考。"
+  shape: "表达方式（共 {{total}} 条）　{{shape}}"
+  intent: "消息意图（共 {{total}} 条）　{{intent}}"
+  boundary: "以当前对话为准，结合样本量和占比判断，勿推断用户的选择或授权。"
+
+# 在「预测设置」中展开「系统提示词」即可编辑。使用自定义提示词时不追加偏好。
+prompt: |-
+  对话仅供参考，CONTEXT CHECKPOINT 是摘要。
+  previous 标注最后一条 HUMAN 的表达和本意，留意反问。reply 指其之前的 AI 回复。未知项省略。
+  next 根据最新对话内容和用户的表达习惯，预测用户最可能发送的下一句话。无合理续写时 text 写 ""。
+
+  改写或精简用 modify，提质提速用 optimize。action_completed 仅指用户反馈结果。
+  shape: question instruction choice result
+  intent: explain analyze implement modify optimize debug verify compare clarify correct continue confirm summarize other
+  reply: options comparison implementation verification diagnosis explanation
+  scene: options awaiting_action action_completed delivered unclear
+
+  只输出 YAML，text 双引号单行，最多200字符。
+
+  previous:
+    shape: question
+    intent: correct
+    reply: implementation
+  next:
+    scene: delivered
+    shape: instruction
+    intent: verify
+    text: "再测一下。"
