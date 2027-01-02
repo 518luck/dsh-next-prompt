@@ -1,6 +1,6 @@
-# dsh-next-prompt
+# dsh-next-suggestion
 
-这个 DeepSeek Harness Web 插件为输入框提供**下一句预测**和 **bash 风格历史召回**。
+这个 DeepSeek Harness Web 插件专注于输入框的**下一句提示**，并顺带提供 **bash 风格历史召回**。
 
 两项功能可独立开关。浏览器负责编辑器交互，DSH 宿主负责预测和用量统计。预测默认跟随会话模型，也可在「设置 → 输入助手 → 预测设置」里单独指定模型和推理强度。模型请求会发送对话内容给所选模型服务。
 
@@ -119,7 +119,7 @@ next:
 ## 安装
 
 ```sh
-dsh plugin --profile web add github:518luck/dsh-next-prompt
+dsh plugin --profile web add dsh-next-suggestion
 ```
 
 本地开发时在 profile 里 `link:` 本目录，然后在设置页开启对应开关。

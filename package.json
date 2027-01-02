@@ -1,7 +1,7 @@
 {
-  "name": "dsh-next-prompt",
+  "name": "dsh-next-suggestion",
   "version": "0.2.0",
-  "description": "DSH web plugin for the composer: predicts the user's next message after a turn ends (role-tagged session nodes, provider metadata, ghosted suggestion — -> or Tab accepts, Esc dismisses, Ctrl/Cmd+Shift+Space predicts now) and adds bash-style prompt history (Up/Down with prefix search and pending-line restore, optional cross-session ring).",
+  "description": "DSH web plugin focused on next-sentence prompts: predicts the next message in the composer after a turn ends (→ or Tab accepts, Esc dismisses, Ctrl/Cmd+Shift+Space predicts now), with a lightweight bash-style prompt history.",
   "keywords": [
     "composer",
     "deepseek-harness",
@@ -13,6 +13,7 @@
     "suggestion"
   ],
   "type": "module",
+  "author": "518luck",
   "repository": {
     "type": "git",
     "url": "https://github.com/518luck/dsh-next-prompt"

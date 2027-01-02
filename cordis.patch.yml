@@ -5,4 +5,4 @@
 # modules node half serves exports["./client"] to the browser.
 - insert:
     - id: dsh-next-prompt
-      name: dsh-next-prompt
+      name: dsh-next-suggestion
