@@ -21,7 +21,8 @@ test('the built-in prompt accepts a single sample and never adds empty dimension
 
 test('the default next instruction predicts the most likely message and permits silence', () => {
   assert.equal(DEFAULT_PROMPT.split('\n').find(line => line.startsWith('next ')),
-    'next 根据最新对话内容和用户的表达习惯，预测用户最可能发送的下一句话。无合理续写时 text 写 ""。')
+    'next 根据最新对话内容和用户的表达习惯，预测用户最可能发送的下一句话。text 必须按当前对话重新生成；示例只示意格式，不要照抄示例句。无合理续写时 text 写 ""。')
+  assert.match(DEFAULT_PROMPT, /示例（只示意标注口径，不是固定回答）/)
   const response = { next: { scene: 'unclear', shape: 'instruction', intent: 'verify', text: '再帮我核对一下页面状态。' } }
   assert.equal(judgePrediction(stringify(response)).verdict.text, response.next.text)
 })

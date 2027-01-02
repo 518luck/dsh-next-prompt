@@ -21,7 +21,7 @@ preferenceHints:
 prompt: |-
   对话仅供参考，CONTEXT CHECKPOINT 是摘要。
   previous 标注最后一条 HUMAN 的表达和本意，留意反问。reply 指其之前的 AI 回复。未知项省略。
-  next 根据最新对话内容和用户的表达习惯，预测用户最可能发送的下一句话。无合理续写时 text 写 ""。
+  next 根据最新对话内容和用户的表达习惯，预测用户最可能发送的下一句话。text 必须按当前对话重新生成；示例只示意格式，不要照抄示例句。无合理续写时 text 写 ""。
 
   改写或精简用 modify，提质提速用 optimize。action_completed 仅指用户反馈结果。
   shape: question instruction choice result
@@ -31,6 +31,8 @@ prompt: |-
 
   只输出 YAML，text 双引号单行，最多200字符。
 
+  示例（只示意标注口径，不是固定回答）：假设上一轮助手刚改了代码，最后一条 HUMAN 是「我不是说了只分析吗？」。
+
   previous:
     shape: question
     intent: correct
@@ -39,4 +41,4 @@ prompt: |-
     scene: delivered
     shape: instruction
     intent: verify
-    text: "再测一下。"
+    text: "先恢复改动前的版本。"
