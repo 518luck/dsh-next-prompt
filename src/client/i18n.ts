@@ -1,11 +1,11 @@
 /**
- * Translations for dsh-next-prompt, following the DSH app locale.
+ * Translations for dsh-next-suggestion, following the DSH app locale.
  *
- * @module dsh-next-prompt/client/i18n
+ * @module dsh-next-suggestion/client/i18n
  */
 
 /** Locale namespace this plugin registers under. */
-export const NS = 'dsh-next-prompt'
+export const NS = 'dsh-next-suggestion'
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {

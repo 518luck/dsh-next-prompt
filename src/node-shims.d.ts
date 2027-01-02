@@ -7,7 +7,7 @@
  * surface used here keeps both halves honest, and documents the host's exact
  * filesystem contract.
  *
- * @module dsh-next-prompt/node-shims
+ * @module dsh-next-suggestion/node-shims
  */
 
 declare module 'node:buffer' {

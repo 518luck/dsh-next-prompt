@@ -52,7 +52,7 @@ export class RecordStorage {
   }
 
   private write(operation: () => Promise<void>): void {
-    void this.enqueue(operation).catch(error => console.warn('[dsh-next-prompt] record write failed:', error))
+    void this.enqueue(operation).catch(error => console.warn('[dsh-next-suggestion] record write failed:', error))
   }
 
   metric(line: string): void {

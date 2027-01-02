@@ -1,5 +1,5 @@
 /**
- * Standalone build for dsh-next-prompt: a node-half lib plus the browser client
+ * Standalone build for dsh-next-suggestion: a node-half lib plus the browser client
  * bundle in the DSH __ModuleLoader__ closure-factory format. Externals (react
  * and the official @deepseek-ai platform packages) are resolved from the
  * browser module table, never bundled; everything else inlines.
@@ -13,7 +13,7 @@ import { compileConfig } from './src/configSchema.ts'
 const VERSION = (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version
 
 /** The plugin id stamped into the __ModuleLoader__.load handoff. */
-const ID = 'dsh-next-prompt'
+const ID = 'dsh-next-suggestion'
 
 /** Platform-module externals answered by the browser module table at runtime. */
 const EXTERNALS = [
@@ -31,9 +31,9 @@ const EXTERNALS = [
 const NODE_ENV = 'production'
 
 // Validate before shipping. Neither runtime has to parse the built-in file.
-const { settings, preview } = compileConfig(readFileSync(new URL('./dsh-next-prompt.yaml', import.meta.url), 'utf8'))
+const { settings, preview } = compileConfig(readFileSync(new URL('./dsh-next-suggestion.yaml', import.meta.url), 'utf8'))
 const inlineConfig = {
-  name: 'next-prompt-config',
+  name: 'next-suggestion-config',
   load(id: string) {
     if (!/\/configDefaults\.[jt]s$/.test(id)) return null
     return `export const DEFAULT_SETTINGS = ${JSON.stringify(settings)}

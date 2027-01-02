@@ -100,8 +100,8 @@ test('model labels are independent of retention metrics and reset when disabled'
 
 test('intent and style learn independently, ignore browser counts and reset together', async t => {
   const host = await attachLearning(t)
-  const style = 'dsh-next-prompt.style'
-  const intent = 'dsh-next-prompt.intent'
+  const style = 'dsh-next-suggestion.style'
+  const intent = 'dsh-next-suggestion.intent'
   const data = new Map([[style, JSON.stringify({ question: 3 })]])
   globalThis.window = { localStorage: { getItem: k => data.get(k) ?? null, setItem: (k,v) => data.set(k,v), removeItem: k => data.delete(k) } }
   t.after(() => { setPref('promptOverride', ''); setPref('personalize', false); delete globalThis.window })
@@ -142,7 +142,7 @@ test('intent and style learn independently, ignore browser counts and reset toge
 test('explicit metrics export links full saved inputs to decisions, skipping evicted or undecided records', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-pairs-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const storage = new RecordStorage(join(dir, 'dsh-next-prompt'), { maxCount: 2 })
+  const storage = new RecordStorage(join(dir, 'dsh-next-suggestion'), { maxCount: 2 })
   const input = '初始要求' + '完整上下文'.repeat(3000)
   storage.metric(JSON.stringify({ kind: 'accepted', context: '旧片段', candidate: '旧建议' }) + '\n')
   for (const id of ['evicted', 'saved', 'undecided']) {
@@ -170,7 +170,7 @@ test('explicit metrics export links full saved inputs to decisions, skipping evi
 test('a cached display exports its decision against the original record without merging attempts', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-cached-pairs-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const storage = new RecordStorage(join(dir, 'dsh-next-prompt'))
+  const storage = new RecordStorage(join(dir, 'dsh-next-suggestion'))
   storage.save({ ts: Date.now(), attemptId: 'original', candidate: '先检查一下', request: {
     system: '提示词', model: 'local', messages: [{ role: 'user', content: [{ type: 'text', text: '原始上下文' }] }],
   } })
@@ -197,7 +197,7 @@ test('a cached display exports its decision against the original record without 
 test('local report deduplicates display decisions, separates older logs and counts observed sends', t => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-metrics-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const path = join(dir, 'dsh-next-prompt')
+  const path = join(dir, 'dsh-next-suggestion')
   mkdirSync(path)
   const rows = [
     { kind: 'shown' }, { kind: 'accepted' },

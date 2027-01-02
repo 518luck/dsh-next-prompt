@@ -762,7 +762,7 @@ test('route settings notify immediately and keep working when localStorage is un
   assert.equal(getRouteChoice().effort, 'low')
   assert.equal(changes, 2)
   stored = JSON.stringify({ provider: 'another-window', model: 'm' })
-  storageListener({ key: 'dsh-next-prompt.route' })
+  storageListener({ key: 'dsh-next-suggestion.route' })
   assert.equal(getRouteChoice().provider, 'another-window')
   assert.equal(changes, 3)
   stop()

@@ -5,7 +5,7 @@
  * Visible surfaces share viewport events. Only a painted suggestion observes
  * its editor, the hint preference and dialogs mounted above it.
  *
- * @module dsh-next-prompt/client/overlay
+ * @module dsh-next-suggestion/client/overlay
  */
 import { COMPOSER_CARD, composerCard, editorHost, editorText } from './editor.ts'
 import { getActiveBridge, subscribeActiveBridge, type PredictStatus } from './predict.ts'
@@ -379,7 +379,7 @@ export function installStyle(navigate?: () => boolean): void {
     startTraceStream()
   })
   // Older builds left this never-cleared flag behind; nothing reads it now.
-  try { window.localStorage.removeItem('dsh-next-prompt.accepted') } catch { /* storage unavailable */ }
+  try { window.localStorage.removeItem('dsh-next-suggestion.accepted') } catch { /* storage unavailable */ }
 }
 
 /** No scroll or resize work during ordinary typing, generation or background use. */

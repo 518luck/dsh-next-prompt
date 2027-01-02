@@ -1,9 +1,9 @@
 /**
- * dsh-next-prompt, browser half: the composer prediction entry plus a settings
+ * dsh-next-suggestion, browser half: the composer prediction entry plus a settings
  * section with the plugin's switches, internationalized (zh/en follows the DSH
  * app locale).
  *
- * @module dsh-next-prompt/client
+ * @module dsh-next-suggestion/client
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 // Type-only: pulls the Context merge (ctx.slots) from the renderer service.
@@ -25,7 +25,7 @@ import { setTranslator, T } from './i18n.ts'
 // plugin declares its own dictionary namespace.
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
-    'dsh-next-prompt': TranslationKeys
+    'dsh-next-suggestion': TranslationKeys
   }
 }
 import { createBridge, getActiveBridge, mountContribution, setActiveBridge, type PredictBridge } from './predict.ts'
@@ -41,7 +41,7 @@ export const BUILD = '2026-12-26 event-driven'
 /** Required services: the slot registry, the locale service. */
 export const inject = ['slots', 'locale']
 
-const SECTION_ID = 'dsh-next-prompt'
+const SECTION_ID = 'dsh-next-suggestion'
 
 /** DSH 0.4 shares the sidebar settings store with its menu and shortcut.
  * Its root handle returns that same instance. Older shells can lack this action.
@@ -62,8 +62,8 @@ export function openInputSettings(ctx: ClientContext): boolean {
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
-  console.info(`[dsh-next-prompt] client build ${BUILD}`)
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-next-prompt: dictionaries')
+  console.info(`[dsh-next-suggestion] client build ${BUILD}`)
+  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-next-suggestion: dictionaries')
   setTranslator(ctx.locale.bind(NS))
 
   // Style first: the overlay hides the composer's own placeholder.
@@ -71,7 +71,7 @@ export function apply(ctx: ClientContext): void {
   // Every module-level resource dies with this plugin instance.
   ctx.effect(() => () => {
     disposeOverlay()
-  }, 'dsh-next-prompt: overlay resources')
+  }, 'dsh-next-suggestion: overlay resources')
 
   // The prediction needs the `remote` service: mount this package's host face
   // from an injected child context, then publish the bridge to the composer.
@@ -83,7 +83,7 @@ export function apply(ctx: ClientContext): void {
       disposed = true
       stopLearning?.()
       if (ownedBridge !== null && getActiveBridge() === ownedBridge) setActiveBridge(null)
-    }, 'dsh-next-prompt: remote bridge')
+    }, 'dsh-next-suggestion: remote bridge')
     void mountContribution(remoteCtx).then((mounted) => {
       if (!mounted || disposed) return
       ownedBridge = createBridge(remoteCtx)
@@ -93,14 +93,14 @@ export function apply(ctx: ClientContext): void {
   })
 
   ctx.slots.inject('conversation.input.right', () => ctx.slots.register(
-    { name: 'conversation.input.right', id: 'dsh-next-prompt' },
+    { name: 'conversation.input.right', id: 'dsh-next-suggestion' },
     NextPrompt,
   ))
   // The trace affordance sits in the left tool row (next to the + button) and
   // is always reachable: it explains what the predictor did, or why it did
   // nothing at all.
   ctx.slots.inject('conversation.input.left', () => ctx.slots.register(
-    { name: 'conversation.input.left', id: 'dsh-next-prompt-trace' },
+    { name: 'conversation.input.left', id: 'dsh-next-suggestion-trace' },
     TraceButton,
   ))
   ctx.slots.inject('settings.section.icon', () => ctx.slots.register(

@@ -1,12 +1,12 @@
 /**
- * Composer editor abstraction for dsh-next-prompt (minimal copy).
+ * Composer editor abstraction for dsh-next-suggestion (minimal copy).
  *
  * DSH ≤ 0.1.1: the composer input is a <textarea> inside `[data-composer-card]`.
  * DSH ≥ 0.1.2: it is a Lexical contenteditable host (`[data-composer-input]`).
  * Draft writes always flow through `inputActions.setDraft`, so this module only
  * needs to locate the host, read its text and place the caret.
  *
- * @module dsh-next-prompt/client/editor
+ * @module dsh-next-suggestion/client/editor
  */
 
 export const COMPOSER_CARD = '[data-composer-card]'

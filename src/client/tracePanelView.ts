@@ -5,7 +5,7 @@
  * panel tracks which tab is open and what the last status was; this file turns
  * that into elements.
  *
- * @module dsh-next-prompt/client/tracePanelView
+ * @module dsh-next-suggestion/client/tracePanelView
  */
 import { DEFAULT_SETTINGS, settingsYaml } from '../config.ts'
 import type { StorageTarget, StorageUsage } from '../recordTypes.ts'
@@ -620,7 +620,7 @@ function createStorage(host: HTMLElement): (visible: boolean) => void {
   const total = element('span', 'storage-total')
   const refresh = action('storage-refresh', '', () => void load())
   refresh.append(panelIcon('refresh'), element('span', 'link-label', T('storage.refresh')))
-  const diskHelp = T('storage.title.note') + '\n' + T('storage.directory') + ' ~/.dsh/dsh-next-prompt/'
+  const diskHelp = T('storage.title.note') + '\n' + T('storage.directory') + ' ~/.dsh/dsh-next-suggestion/'
   header.append(settingLabel('strong', 'learning-title', T('storage.title'), diskHelp), total, refresh)
   const feedback = element('p', 'note')
   feedback.setAttribute('role', 'status')

@@ -7,7 +7,7 @@
  * a missing host, an unmounted descriptor or a dead connection must never
  * disturb the composer.
  *
- * @module dsh-next-prompt/client/predict
+ * @module dsh-next-suggestion/client/predict
  */
 
 import type { PreferenceHints } from '../config.ts'
@@ -152,30 +152,30 @@ function strictCodec(typeSymbol: string): {
 
 /** Hand-written consumer descriptors for this package's host face. */
 const CONTRIBUTION = {
-  package: 'dsh-next-prompt',
+  package: 'dsh-next-suggestion',
   descriptors: [
     {
-      id: 'dsh-next-prompt#nextPrompt/storageUsage',
+      id: 'dsh-next-suggestion#nextPrompt/storageUsage',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'storageUsage',
       invocation: { kind: 'direct' },
       parameters: [],
-      result: strictCodec('dsh-next-prompt#nextPrompt/storageUsage:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/storageUsage:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/clearStorage',
+      id: 'dsh-next-suggestion#nextPrompt/clearStorage',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'clearStorage',
       invocation: { kind: 'direct' },
       parameters: [
-        { name: 'target', wire: 'target', source: 'json', codec: strictCodec('dsh-next-prompt#nextPrompt/clearStorage:target') },
+        { name: 'target', wire: 'target', source: 'json', codec: strictCodec('dsh-next-suggestion#nextPrompt/clearStorage:target') },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/clearStorage:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/clearStorage:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/observeLearning',
+      id: 'dsh-next-suggestion#nextPrompt/observeLearning',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'observeLearning',
@@ -183,21 +183,21 @@ const CONTRIBUTION = {
       invocation: { kind: 'direct' },
       mode: 'stream',
       parameters: [],
-      result: strictCodec('dsh-next-prompt#nextPrompt/observeLearning:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/observeLearning:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/updateLearning',
+      id: 'dsh-next-suggestion#nextPrompt/updateLearning',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'updateLearning',
       invocation: { kind: 'direct' },
       parameters: [
-        { name: 'change', wire: 'change', source: 'json', codec: strictCodec('dsh-next-prompt#nextPrompt/updateLearning:change') },
+        { name: 'change', wire: 'change', source: 'json', codec: strictCodec('dsh-next-suggestion#nextPrompt/updateLearning:change') },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/updateLearning:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/updateLearning:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/predict',
+      id: 'dsh-next-suggestion#nextPrompt/predict',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'predict',
@@ -208,33 +208,33 @@ const CONTRIBUTION = {
           name: 'request',
           wire: 'request',
           source: 'json',
-          codec: strictCodec('dsh-next-prompt#nextPrompt/predict:request'),
+          codec: strictCodec('dsh-next-suggestion#nextPrompt/predict:request'),
         },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/predict:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/predict:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/cachedPrediction',
+      id: 'dsh-next-suggestion#nextPrompt/cachedPrediction',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'cachedPrediction',
       invocation: { kind: 'direct' },
       parameters: [
-        { name: 'request', wire: 'request', source: 'json', codec: strictCodec('dsh-next-prompt#nextPrompt/cachedPrediction:request') },
+        { name: 'request', wire: 'request', source: 'json', codec: strictCodec('dsh-next-suggestion#nextPrompt/cachedPrediction:request') },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/cachedPrediction:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/cachedPrediction:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/status',
+      id: 'dsh-next-suggestion#nextPrompt/status',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'status',
       invocation: { kind: 'direct' },
       parameters: [],
-      result: strictCodec('dsh-next-prompt#nextPrompt/status:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/status:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/observe',
+      id: 'dsh-next-suggestion#nextPrompt/observe',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'observe',
@@ -242,10 +242,10 @@ const CONTRIBUTION = {
       invocation: { kind: 'direct' },
       mode: 'stream',
       parameters: [],
-      result: strictCodec('dsh-next-prompt#nextPrompt/observe:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/observe:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/watch',
+      id: 'dsh-next-suggestion#nextPrompt/watch',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'watch',
@@ -258,13 +258,13 @@ const CONTRIBUTION = {
           name: 'request',
           wire: 'request',
           source: 'json',
-          codec: strictCodec('dsh-next-prompt#nextPrompt/watch:request'),
+          codec: strictCodec('dsh-next-suggestion#nextPrompt/watch:request'),
         },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/watch:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/watch:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/routeInfo',
+      id: 'dsh-next-suggestion#nextPrompt/routeInfo',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'routeInfo',
@@ -274,34 +274,34 @@ const CONTRIBUTION = {
           name: 'provider',
           wire: 'provider',
           source: 'json',
-          codec: strictCodec('dsh-next-prompt#nextPrompt/routeInfo:provider'),
+          codec: strictCodec('dsh-next-suggestion#nextPrompt/routeInfo:provider'),
         },
         {
           name: 'model',
           wire: 'model',
           source: 'json',
-          codec: strictCodec('dsh-next-prompt#nextPrompt/routeInfo:model'),
+          codec: strictCodec('dsh-next-suggestion#nextPrompt/routeInfo:model'),
         },
         {
           name: 'sessionId',
           wire: 'sessionId',
           source: 'json',
-          codec: strictCodec('dsh-next-prompt#nextPrompt/routeInfo:sessionId'),
+          codec: strictCodec('dsh-next-suggestion#nextPrompt/routeInfo:sessionId'),
         },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/routeInfo:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/routeInfo:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/models',
+      id: 'dsh-next-suggestion#nextPrompt/models',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'models',
       invocation: { kind: 'direct' },
       parameters: [],
-      result: strictCodec('dsh-next-prompt#nextPrompt/models:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/models:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/note',
+      id: 'dsh-next-suggestion#nextPrompt/note',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'note',
@@ -311,13 +311,13 @@ const CONTRIBUTION = {
           name: 'note',
           wire: 'note',
           source: 'json',
-          codec: strictCodec('dsh-next-prompt#nextPrompt/note:note'),
+          codec: strictCodec('dsh-next-suggestion#nextPrompt/note:note'),
         },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/note:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/note:result'),
     },
     {
-      id: 'dsh-next-prompt#nextPrompt/metric',
+      id: 'dsh-next-suggestion#nextPrompt/metric',
       service: 'nextPrompt',
       namespace: 'nextPrompt',
       method: 'metric',
@@ -327,10 +327,10 @@ const CONTRIBUTION = {
           name: 'event',
           wire: 'event',
           source: 'json',
-          codec: strictCodec('dsh-next-prompt#nextPrompt/metric:event'),
+          codec: strictCodec('dsh-next-suggestion#nextPrompt/metric:event'),
         },
       ],
-      result: strictCodec('dsh-next-prompt#nextPrompt/metric:result'),
+      result: strictCodec('dsh-next-suggestion#nextPrompt/metric:result'),
     },
   ],
 } as const
@@ -392,7 +392,7 @@ export async function mountContribution(ctx: unknown): Promise<boolean> {
     await remote.$mount(CONTRIBUTION)
     return true
   } catch (error) {
-    console.warn('[dsh-next-prompt] prediction bridge unavailable:', error)
+    console.warn('[dsh-next-suggestion] prediction bridge unavailable:', error)
     return false
   }
 }

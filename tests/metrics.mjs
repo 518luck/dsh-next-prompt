@@ -3,7 +3,7 @@
  * Read the local composer metrics log.
  *
  * The plugin appends one JSON line per event to
- *   ${DSH_HOME:-~/.dsh}/dsh-next-prompt/metrics.jsonl
+ *   ${DSH_HOME:-~/.dsh}/dsh-next-suggestion/metrics.jsonl
  *
  * Version 3 ties each decision to a display and measures subsequent retention.
  * Only --export joins decisions to the separately opted-in prediction records.
@@ -19,7 +19,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const DSH_HOME = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-const FILE = join(DSH_HOME, 'dsh-next-prompt', 'metrics.jsonl')
+const FILE = join(DSH_HOME, 'dsh-next-suggestion', 'metrics.jsonl')
 
 let text
 try {
@@ -100,7 +100,7 @@ if (exportIndex !== -1) {
     console.error('用法: node tests/metrics.mjs --export <out.jsonl>')
     process.exit(1)
   }
-  const directory = join(DSH_HOME, 'dsh-next-prompt', 'contexts')
+  const directory = join(DSH_HOME, 'dsh-next-suggestion', 'contexts')
   let files = []
   try {
     files = readdirSync(directory, { withFileTypes: true })

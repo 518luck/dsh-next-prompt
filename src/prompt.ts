@@ -3,7 +3,7 @@
  * The model classifies the last HUMAN and predicts the next one in a single
  * YAML response. A missing classification never blocks a valid suggestion.
  *
- * @module dsh-next-prompt/prompt
+ * @module dsh-next-suggestion/prompt
  */
 
 import { isMap, parseDocument } from 'yaml'

@@ -6,7 +6,7 @@
  * in enum form, not component state, so the hook can set it without
  * re-rendering the composer.
  *
- * @module dsh-next-prompt/client/activity
+ * @module dsh-next-suggestion/client/activity
  */
 
 /** Whether a prediction is currently running. */

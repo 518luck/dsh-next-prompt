@@ -17,7 +17,7 @@
  *   0.4.x    the same Chat snapshot, but the assistant view node is
  *            `kind: 'assistant-step'` with `data: { blocks, finalNode, ... }`
  *
- * @module dsh-next-prompt/client/nodes
+ * @module dsh-next-suggestion/client/nodes
  */
 import { predictionText } from '../context.ts'
 

@@ -24,7 +24,7 @@ const command = z.discriminatedUnion('kind', [
 ])
 
 const spec = defineDomain({
-  name: 'dsh_next_prompt_learning',
+  name: 'dsh_next_suggestion_learning',
   version: 1,
   tables: { preferences: domainTable<string, LearningState>(record) },
 })

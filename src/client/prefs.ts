@@ -2,7 +2,7 @@
  * Browser settings live in localStorage. Learning is a read-only projection of
  * the current host's storageDomain stream and is never saved by this module.
  *
- * @module dsh-next-prompt/client/prefs
+ * @module dsh-next-suggestion/client/prefs
  */
 
 import { DEFAULT_SETTINGS, hintOverride, type PreferenceHints } from '../config.ts'
@@ -43,7 +43,7 @@ export interface PluginPrefs {
   globalHistory: boolean
 }
 
-const STORAGE_KEY = 'dsh-next-prompt.prefs'
+const STORAGE_KEY = 'dsh-next-suggestion.prefs'
 /** Stored shape version. */
 const STORE_VERSION = 6
 const DEFAULTS: PluginPrefs = {

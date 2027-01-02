@@ -5,7 +5,7 @@
  * them. The rules are readline's: the typed line is the prefix, the walk stays
  * inside the matches, and leaving the list restores the pending line.
  *
- * @module dsh-next-prompt/client/browse
+ * @module dsh-next-suggestion/client/browse
  */
 
 /** Indices of history entries that start with `prefix`, newest last. */

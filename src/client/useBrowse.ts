@@ -8,7 +8,7 @@
  * Each handler returns whether it consumed the event, so the composer keeps the
  * original key order (this module never reorders the caller's chain).
  *
- * @module dsh-next-prompt/client/useBrowse
+ * @module dsh-next-suggestion/client/useBrowse
  */
 import { useCallback } from 'react'
 import { editorHost, editorSelectionOffsets } from './editor.ts'

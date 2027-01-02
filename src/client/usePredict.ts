@@ -10,7 +10,7 @@
  * edge of the session's running flag, and every conversation mutation. There is
  * no polling — a module-level interval would survive module reloads.
  *
- * @module dsh-next-prompt/client/usePredict
+ * @module dsh-next-suggestion/client/usePredict
  */
 import { useCallback, useEffect, useRef } from 'react'
 import type { InputActions } from '@deepseek-ai/dsh-client-ui-conversation/client'

@@ -29,7 +29,7 @@ await median('Node 编译并初始化客户端模块（模拟宿主依赖）', i
   const init = new Script(`(window => { ${source}\n}) /* ${i} */`).runInThisContext()
   let entry
   init({ __ModuleLoader__: { load: descriptor => { entry = descriptor } } })
-  assert.equal(entry.id, 'dsh-next-prompt')
+  assert.equal(entry.id, 'dsh-next-suggestion')
   const plugin = entry.factory(id => { assert.ok(peers.has(id), id); return {} })
   assert.equal(typeof plugin.apply, 'function')
 })
@@ -64,7 +64,7 @@ await median('30 万汉字，4096 窗口（固定模拟摘要）', async () => {
 })
 console.log('摘要调用', calls, '次，预算估算', probes, '次，累计处理', chars, '字符')
 
-const dir = mkdtempSync(join(tmpdir(), 'next-prompt-bench-'))
+const dir = mkdtempSync(join(tmpdir(), 'next-suggestion-bench-'))
 try {
   const text = '测试123\n'.repeat(128)
   await median('连续写入 120 条预测记录并读取占用', async i => {

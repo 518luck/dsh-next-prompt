@@ -10,7 +10,7 @@
  * Vanilla DOM, like the plugin's other overlays: it is opened from a button and
  * updated by host events while it is visible.
  *
- * @module dsh-next-prompt/client/tracePanel
+ * @module dsh-next-suggestion/client/tracePanel
  */
 import { DEFAULT_SETTINGS } from '../config.ts'
 import { getActiveBridge, type ModelChoice, type PredictBridge, type PredictStatus, type RouteInfo } from './predict.ts'
@@ -102,7 +102,7 @@ export interface RouteChoice {
   readonly effort?: string
 }
 
-const ROUTE_KEY = 'dsh-next-prompt.route'
+const ROUTE_KEY = 'dsh-next-suggestion.route'
 let routeChoice: RouteChoice | undefined
 const routeListeners = new Set<() => void>()
 

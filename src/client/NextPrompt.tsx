@@ -4,7 +4,7 @@
  *
  * Renders nothing; all visible output is the vanilla-DOM overlay.
  *
- * @module dsh-next-prompt/client/NextPrompt
+ * @module dsh-next-suggestion/client/NextPrompt
  */
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'

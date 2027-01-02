@@ -6,12 +6,12 @@
  * Pure apart from the storage reads/writes, so the composer keeps only the thin
  * effects that call it.
  *
- * @module dsh-next-prompt/client/historyRing
+ * @module dsh-next-suggestion/client/historyRing
  */
 import type { PromptMessage } from './nodes.ts'
 
 /** Storage key for the persisted ring. */
-export const RING_KEY = 'dsh-next-prompt.global'
+export const RING_KEY = 'dsh-next-suggestion.global'
 /** Maximum entries kept (oldest dropped). */
 export const RING_CAP = 200
 

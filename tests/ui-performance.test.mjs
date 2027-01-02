@@ -1071,7 +1071,7 @@ test('all three settings pages put help directly on label text without permanent
   checkHelp(privacy, ['记录采纳数据', '保存完整预测上下文和建议', '本机磁盘占用', '预测记录', '采纳统计（含旧日志）'])
   const details = privacy.querySelectorAll('.dsh-np-help').map(target => target.getAttribute('aria-description')).join('\n')
   assert.match(details, /敏感/)
-  assert.match(details, /~\/\.dsh\/dsh-next-prompt\//)
+  assert.match(details, /~\/\.dsh\/dsh-next-suggestion\//)
   assert.doesNotMatch(privacy.textContent, /本机统计展示|在本机保存每次预测|自动删除最旧的记录/)
 })
 
@@ -1411,7 +1411,7 @@ test('advanced settings keep the prompt editor and configuration viewer without 
 
 test('the old JSON template stays in the local backup and a focused editor respects changes from another window', async () => {
   setup()
-  const key = 'dsh-next-prompt.prefs'
+  const key = 'dsh-next-suggestion.prefs'
   const initial = stored.get(key)
   const old = 'OUTPUT STRICT JSON ONLY:\n{"candidates":[],"selected":0}'
   const replace = value => {

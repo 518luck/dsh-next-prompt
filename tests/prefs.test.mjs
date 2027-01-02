@@ -3,7 +3,7 @@ import test from 'node:test'
 import { buildSystem, DEFAULT_PROMPT } from '../src/prompt.ts'
 import { learningHost, flushLearning } from './learning-host.mjs'
 
-const KEY = 'dsh-next-prompt.prefs'
+const KEY = 'dsh-next-suggestion.prefs'
 
 function storage(t, initial) {
   let raw = initial ? JSON.stringify(initial) : null

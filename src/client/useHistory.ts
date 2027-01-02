@@ -2,7 +2,7 @@
  * The composer's prompt history, with a separately retained session log so
  * turning off cross-session recall never depends on the visible node window.
  *
- * @module dsh-next-prompt/client/useHistory
+ * @module dsh-next-suggestion/client/useHistory
  */
 import { useEffect, useRef } from 'react'
 import { observeSubmission } from './outcomes.ts'

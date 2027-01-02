@@ -1,4 +1,4 @@
-# dsh-next-prompt — 实施计划
+# dsh-next-suggestion — 实施计划
 
 DSH Web 插件为输入框提供「下一句预测」和「bash 风格历史召回」。两个模块彼此独立。
 
@@ -29,7 +29,7 @@ DSH Web 插件为输入框提供「下一句预测」和「bash 风格历史召�
 ## 3. 目录结构
 
 ```
-dsh-next-prompt/
+dsh-next-suggestion/
   package.json            # bundle 清单 + client 声明
   cordis.patch.yml        # 插入一行 dsh.client roster
   tsconfig.json           # 严格 TS（与 prompt-history 对齐）

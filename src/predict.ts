@@ -18,7 +18,7 @@
  *    rejected before I/O — no clamping, no aliasing. Only declared ids may be
  *    sent.
  *
- * @module dsh-next-prompt/predict
+ * @module dsh-next-suggestion/predict
  */
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { symbols, type Context } from '@deepseek-ai/cordis'
@@ -106,7 +106,7 @@ export interface PredictResult {
 }
 
 /** All services using this plugin directory share one ordered writer. */
-const records = new RecordStorage(join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-next-prompt'))
+const records = new RecordStorage(join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-next-suggestion'))
 let captureGeneration = 0
 
 /** One trace line: what the pipeline did, and when. */

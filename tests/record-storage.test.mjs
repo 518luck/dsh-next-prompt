@@ -8,7 +8,7 @@ import { RecordStorage } from '../src/recordStorage.ts'
 function setup(t, limits) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-records-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const dir = join(root, 'dsh-next-prompt')
+  const dir = join(root, 'dsh-next-suggestion')
   const contexts = join(dir, 'contexts')
   const records = () => readdirSync(contexts).sort().map(file => JSON.parse(readFileSync(join(contexts, file), 'utf8')))
   return { dir, contexts, records, storage: new RecordStorage(dir, limits) }
