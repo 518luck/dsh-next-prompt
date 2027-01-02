@@ -123,9 +123,9 @@ window.localStorage = {
 }
 Object.assign(globalThis, { document, window, Node: Element, Element, HTMLElement: Element, HTMLTextAreaElement: Textarea,
   ResizeObserver: class {
-    constructor(fn) { this.fn = fn; observers.add(this) }
-    observe() {}
-    disconnect() { observers.delete(this) }
+    constructor(fn) { this.fn = fn; this.targets = new Set(); observers.add(this) }
+    observe(target) { this.targets.add(target) }
+    disconnect() { this.targets.clear(); observers.delete(this) }
   },
   MutationObserver: class {
     constructor(fn) { this.fn = fn; observers.add(this) }
@@ -285,6 +285,31 @@ test('100 scroll events coalesce to one rect read and zero text reconstruction',
   assert.equal(counts.overlayRect, 0, 'unchanged width/font does not remeasure text')
   assert.equal(counts.created, 0)
   assert.equal(counts.minHeight, 0, 'observer feedback cannot rewrite identical minHeight')
+})
+
+test('a layout shift that moves the composer without resizing it repaints the ghost', t => {
+  setup()
+  const column = new Element()
+  column.dataset.conversationScroll = ''
+  document.body.append(column)
+  column.append(card)
+  const previousRect = editor.rect
+  t.after(() => {
+    editor.rect = previousRect
+    document.body.append(card)
+    column.remove()
+  })
+  assert.equal(showSuggestion('检查一下当前改动。', editor), true)
+  const ghost = document.querySelector('.dsh-np-suggest')
+  const observer = [...observers].find(item => item instanceof ResizeObserver && item.targets.has(editor))
+  assert.ok(observer, 'the overlay observes the composer host')
+  assert.ok(observer.targets.has(column), 'and the layout ancestor whose resize moves the composer')
+  const left = ghost.style.left
+  editor.rect = { ...(previousRect ?? { left: 100, top: 500, width: 500, height: 40 }), left: 40 }
+  observer.fn([{ target: column }])
+  flushFrame()
+  assert.notEqual(ghost.style.left, left)
+  assert.equal(ghost.style.left, '40px')
 })
 
 test('closing a dialog and opening the gear previews the cached reply without enabling hidden acceptance', async t => {

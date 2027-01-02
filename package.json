@@ -1,6 +1,6 @@
 {
   "name": "dsh-next-suggestion",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "DSH web plugin focused on next-sentence prompts: predicts the next message in the composer after a turn ends (→ or Tab accepts, Esc dismisses, Ctrl/Cmd+Shift+Space predicts now), with a lightweight bash-style prompt history.",
   "keywords": [
     "composer",

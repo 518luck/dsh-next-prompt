@@ -477,7 +477,17 @@ function observeSuggestion(): void {
   const observer = new ResizeObserver(() => { scheduleLayout(true) })
   const card = current?.host.closest<HTMLElement>(COMPOSER_CARD) ?? null
   if (card !== null) observer.observe(card)
-  if (current !== null) observer.observe(current.host)
+  if (current !== null) {
+    observer.observe(current.host)
+    // The overlay is viewport-fixed while the composer can move without being
+    // resized: DSH's session panel reserves room by animating the chat
+    // scrollport's inline padding, and sidebar layouts shift a column clamped
+    // at its minimum/maximum width. Observe the layout ancestors as well, so a
+    // moved composer repaints the ghost instead of leaving it at old coordinates.
+    for (let el = current.host.parentElement; el !== null && el !== document.body; el = el.parentElement) {
+      observer.observe(el)
+    }
+  }
   layoutObserver = observer
   // A modal can cover the editor without resizing it. Only observe the page
   // while a ghost is painted, never during idle typing or streamed replies.
